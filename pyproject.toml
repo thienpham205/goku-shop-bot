@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "goku-shop-core"
+version = "0.1.0"
+description = "Catalog, wallet and order storage shared by GoKu Shop services"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+py-modules = [
+    "binance_topups",
+    "bot_i18n",
+    "catalog_navigation",
+    "sepay",
+    "sepay_orders",
+    "shop_store",
+    "supplier",
+]

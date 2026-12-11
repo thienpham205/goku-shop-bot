@@ -1,0 +1,137 @@
+import re
+from unicodedata import combining, normalize
+
+
+def search_text(value):
+    decomposed = normalize("NFKD", value.casefold()).replace("đ", "d")
+    plain = "".join(char for char in decomposed if not combining(char))
+    return " ".join(re.findall(r"[a-z0-9]+", plain))
+
+
+BRAND_NAMES = {
+    "ChatGPT": r"chat ?gpt|gpt (?:go|plus|pro|business|trial)",
+    "Gemini": r"gemini|antigravity|google (?:ai|ultra)|veo ?[34]",
+    "Canva": r"canva",
+    "CapCut": r"cap ?cut",
+    "Netflix": r"netflix",
+    "YouTube": r"you ?tube|ytb(?: pre)?",
+    "Codex": r"codex",
+    "Claude": r"claude",
+    "Google One": r"google one",
+    "Adobe": r"adobe",
+    "AdGuard": r"adguard",
+    "Apple": r"apple (?:id|music)|icloud",
+    "AutoDesk": r"autodesk",
+    "AWS": r"aws",
+    "Brain.fm": r"brain ?fm",
+    "Coursera": r"coursera",
+    "Crunchyroll": r"crunchyroll",
+    "Cursor": r"cursor",
+    "DeepSeek": r"deep ?seek",
+    "Discord": r"discord",
+    "Dreamina": r"dreamina",
+    "Duolingo": r"duolingo",
+    "ElevenLabs": r"eleven?s? ?labs?|elevenereadr",
+    "Elser AI": r"elser",
+    "ExpressVPN": r"express ?vpn",
+    "Facebook": r"facebook",
+    "Figma": r"figma",
+    "Flora AI": r"flora ai",
+    "FPT Play": r"fpt ?play",
+    "Freepik": r"freepik|magnific",
+    "Galaxy Play": r"galaxy ?play",
+    "Gamma": r"gamma",
+    "Genspark": r"genspark",
+    "GitHub": r"git ?hub",
+    "Gmail": r"gmail",
+    "Google Cloud": r"google cloud",
+    "GPM Login": r"gpm ?login",
+    "Grok": r"grok",
+    "HeyGen": r"hey ?gen",
+    "Higgsfield": r"higgs?field|higg",
+    "HMA VPN": r"hma(?: vpn)?",
+    "Hotspot Shield": r"hotspot shield",
+    "iQIYI": r"iqiyi",
+    "JetBrains": r"jet ?brains?",
+    "Kahoot": r"kahoot",
+    "Kaspersky": r"kaspersky",
+    "Kimi": r"kimi",
+    "Kling": r"kling(?: ?ai)?",
+    "Krea": r"krea",
+    "Leonardo AI": r"leonardo(?: ai)?",
+    "LinkedIn": r"linked ?in",
+    "Locket": r"locket",
+    "Lovable": r"love?able",
+    "MB Bank": r"mb ?bank",
+    "Meitu": r"meitu",
+    "Microsoft 365": r"(?:microsoft )?(?:office|365)|o365|copilot|ms 365",
+    "MiniMax": r"mini ?max",
+    "Muse AI": r"muse(?: ai)?",
+    "Newtake": r"newtake",
+    "NordVPN": r"nord ?vpn",
+    "Norton VPN": r"norton(?: vpn)?",
+    "Notion": r"notion",
+    "OpenArt": r"open ?art",
+    "Outlook": r"outlook|hotmail",
+    "Perplexity": r"perplexity",
+    "PIA VPN": r"pia ?vpn",
+    "Proton": r"proton(?: ?vpn)?",
+    "PureVPN": r"pure ?vpn",
+    "Qwen": r"qwen",
+    "Runway": r"runway",
+    "Scribd": r"scribd",
+    "Seedance": r"seedance",
+    "Spotify": r"spotify",
+    "Studocu": r"studocu",
+    "Suno": r"suno",
+    "Surfshark": r"surf ?shark",
+    "Telegram": r"telegram",
+    "TikTok": r"tik ?tok(?:vn)?",
+    "TV360": r"tv ?360",
+    "VidIQ": r"vid ?iq",
+    "VieON": r"vie ?on",
+    "Voice AI": r"voice ?ai",
+    "VTV Prime": r"vtv prime",
+    "WeChat": r"we ?chat",
+    "Windows": r"windows",
+    "Wink": r"wink",
+    "Xingtu": r"xing ?tu",
+    "Youku": r"youku",
+    "Zoom": r"zoom",
+}
+
+BRANDS = {search_text(label).replace(" ", "_"): label for label in BRAND_NAMES}
+BRAND_PATTERN = re.compile("|".join(fr"(?P<{key}>\b(?:{BRAND_NAMES[label]})\b)" for key, label in BRANDS.items()))
+FEATURED_BRANDS = ("chatgpt", "gemini", "canva", "capcut", "netflix", "youtube")
+BRANDS["other"] = "Khác"
+
+BRAND_MARKERS = {
+    "chatgpt": "✳️", "gemini": "✦", "canva": "🎨", "capcut": "✂️", "netflix": "🎬", "youtube": "▶️",
+    "adguard": "🛡️", "adobe": "🔺", "apple": "🍎", "autodesk": "📐", "aws": "☁️", "brain_fm": "🎧",
+    "claude": "☀️", "codex": "⌨️", "coursera": "🎓", "crunchyroll": "🍥", "cursor": "◈", "deepseek": "🐋",
+    "discord": "🎮", "dreamina": "💫", "duolingo": "🦉", "elevenlabs": "🎙️", "elser_ai": "🎞️", "expressvpn": "🛡️",
+    "facebook": "🔵", "figma": "🖍️", "flora_ai": "🌿", "fpt_play": "🟠", "freepik": "🖼️", "galaxy_play": "🌌",
+    "gamma": "📊", "genspark": "⚡", "github": "🐙", "gmail": "✉️", "google_cloud": "🌤️", "google_one": "1️⃣",
+    "gpm_login": "🔑", "grok": "◉", "heygen": "🗣️", "higgsfield": "🎥", "hma_vpn": "🛡️", "hotspot_shield": "🛡️",
+    "iqiyi": "🟢", "jetbrains": "💻", "kahoot": "❓", "kaspersky": "🛡️", "kimi": "🌙", "kling": "🎞️", "krea": "✦",
+    "leonardo_ai": "🖼️", "linkedin": "💼", "locket": "💛", "lovable": "💜", "mb_bank": "🏦", "meitu": "🌸",
+    "microsoft_365": "🪟", "minimax": "✦", "muse_ai": "🎛️", "newtake": "🎬", "nordvpn": "🏔️", "norton_vpn": "✅",
+    "notion": "📝", "openart": "🎨", "outlook": "📧", "perplexity": "🔍", "pia_vpn": "🔒", "proton": "🟣",
+    "purevpn": "🛡️", "qwen": "💠", "runway": "🎞️", "scribd": "📖", "seedance": "🎥", "spotify": "🎧", "studocu": "📚",
+    "suno": "🎵", "surfshark": "🌊", "telegram": "✈️", "tiktok": "🎵", "tv360": "📺", "vidiq": "📈", "vieon": "📺",
+    "voice_ai": "🔊", "vtv_prime": "📺", "wechat": "💬", "windows": "🪟", "wink": "😉", "xingtu": "✨",
+    "youku": "▶️", "zoom": "📹", "other": "📦",
+}
+
+
+def product_brand(name):
+    match = BRAND_PATTERN.search(search_text(name))
+    return match.lastgroup if match else "other"
+
+
+def brand_sort_key(brand):
+    if brand in FEATURED_BRANDS:
+        return 0, FEATURED_BRANDS.index(brand)
+    if brand == "other":
+        return 2, ""
+    return 1, BRANDS[brand].casefold()
