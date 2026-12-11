@@ -42,6 +42,7 @@ class Settings:
     qr_prefix: str = ""
     binance: BinanceTopups | None = None
     welcome: str = ""
+    brand_logos: bool = True
 
     @classmethod
     def load(cls):
@@ -79,4 +80,4 @@ class Settings:
                          values.get("SEPAY_SANDBOX", "0") == "1"),
                    values.get("SEPAY_QR_ACCOUNT", "").strip(), values.get("SEPAY_QR_BANK", "").strip(),
                    values.get("SEPAY_QR_PREFIX", "").strip(), None if test else BinanceTopups.from_config(values),
-                   welcome)
+                   welcome, values.get("CATALOG_BRAND_LOGOS", "1") == "1")

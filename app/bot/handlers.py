@@ -1584,7 +1584,7 @@ class ShopBot:
             self.store.record_notice(charge, sent=True)
         return True
 
-    def run(self, reload_settings=None, *, on_ready=None):
+    def run(self, reload_settings=None, *, on_ready=None, refresh_branding=None):
         offset = 0
         poll_timeout = 0
         while True:
@@ -1593,6 +1593,8 @@ class ShopBot:
                     settings = reload_settings(self.settings)
                     if settings.token != self.settings.token:
                         self.api = Telegram(settings)
+                    if refresh_branding and (settings.brand_logos, settings.admin_ids) != (self.settings.brand_logos, self.settings.admin_ids):
+                        self.brand_icons, self.menu_icons = refresh_branding(settings, self.api)
                     if self.sync and (settings.supplier_key, settings.sync_seconds) != (self.sync.key, self.sync.seconds):
                         if self.sync.future is not None:
                             self.sync.future.cancel()

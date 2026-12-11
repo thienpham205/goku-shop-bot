@@ -96,17 +96,24 @@ def main():
                 LOG.info("Gửi /id trong chat với bot rồi điền ADMIN_IDS vào .env và khởi động lại.")
             with ThreadPoolExecutor(max_workers=3) as executor:
                 sync = CatalogSync(catalog, executor, settings.supplier_key, settings.sync_seconds)
-                brand_icons = load_icon_ids("emoji_ids", keys=BRANDS)
-                menu_icons = load_icon_ids("menu_emoji_ids")
-                if (brand_icons or menu_icons) and not can_use_button_logos(api, identity, settings.admin_ids):
-                    brand_icons, menu_icons = {}, {}
+
+                def branding(current, client):
+                    if not current.brand_logos:
+                        return {}, {}
+                    brand = load_icon_ids("emoji_ids", keys=BRANDS)
+                    menu = load_icon_ids("menu_emoji_ids")
+                    if (brand or menu) and not can_use_button_logos(client, identity, current.admin_ids):
+                        return {}, {}
+                    return brand, menu
+
+                brand_icons, menu_icons = branding(settings, api)
                 def ready():
                     (ROOT / ".polling-ready").touch()
 
                 ShopBot(api, store, settings, identity["username"], sync,
                         brand_icons=brand_icons, menu_icons=menu_icons, executor=executor,
                         bank_orders=BankOrders(store)).run(configuration_reloader(revision, identity["id"]),
-                                                          on_ready=ready if INSTANCE_DIR else None)
+                                                          on_ready=ready if INSTANCE_DIR else None, refresh_branding=branding)
         finally:
             store.close()
             catalog.close()
