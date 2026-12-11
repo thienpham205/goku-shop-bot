@@ -213,6 +213,9 @@ class CatalogSync:
     def __init__(self, catalog, executor, key, seconds):
         self.catalog = catalog
         self.executor = executor
+        self.configure(key, seconds)
+
+    def configure(self, key, seconds):
         self.key = key
         self.seconds = seconds
         self.future = None
@@ -1581,7 +1584,7 @@ class ShopBot:
             self.store.record_notice(charge, sent=True)
         return True
 
-    def run(self, reload_settings=None):
+    def run(self, reload_settings=None, *, on_ready=None):
         offset = 0
         poll_timeout = 0
         while True:
@@ -1590,9 +1593,16 @@ class ShopBot:
                     settings = reload_settings(self.settings)
                     if settings.token != self.settings.token:
                         self.api = Telegram(settings)
+                    if self.sync and (settings.supplier_key, settings.sync_seconds) != (self.sync.key, self.sync.seconds):
+                        if self.sync.future is not None:
+                            self.sync.future.cancel()
+                        self.sync.configure(settings.supplier_key, settings.sync_seconds)
                     self.settings = settings
                 updates = self.api.call("getUpdates", offset=offset, timeout=poll_timeout, limit=30, request_timeout=15,
                                         allowed_updates=["message", "callback_query", "pre_checkout_query"])
+                if on_ready is not None:
+                    on_ready()
+                    on_ready = None
                 # A checkout has a short response deadline even when the update queue is busy.
                 for update in updates:
                     if "pre_checkout_query" in update:

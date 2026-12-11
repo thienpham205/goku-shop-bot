@@ -1,14 +1,14 @@
 import argparse
 import logging
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 
 from app.bot.handlers import (
     LOG, CatalogSync, ShopBot, Telegram, TelegramError, can_use_button_logos, load_icon_ids,
 )
 from app.bot.navigation import BRANDS
-from app.config import DATA, DOTENV, Settings, read_config
+from app.config import DATA, DOTENV, INSTANCE_DIR, ROOT, Settings, read_config
 from app.services.payments.sepay_orders import BankOrders
 from app.services.shop import ShopStore
 from app.services.supplier import CatalogError, SupplierCatalog, fetch_products
@@ -49,7 +49,7 @@ def configuration_reloader(revision, bot_id):
             LOG.warning("Telegram chưa xác thực được token mới. Bot tiếp tục dùng token đang chạy.")
             return previous
         LOG.info("Đã cập nhật cấu hình từ .env.")
-        return replace(settings, supplier_key=previous.supplier_key, sync_seconds=previous.sync_seconds)
+        return settings
 
     return reload_settings
 
@@ -74,6 +74,9 @@ def main():
         settings = Settings.load()
         api = Telegram(settings)
         identity = api.call("getMe")
+        expected = os.environ.get("GOKU_BOT_ID")
+        if expected and str(identity["id"]) != expected:
+            raise ValueError("Token không thuộc bot đã kết nối với cửa hàng này.")
         api.call("setMyCommands", commands=[
             {"command": "start", "description": "Mở cửa hàng"},
             {"command": "shop", "description": "Danh mục sản phẩm"},
@@ -97,9 +100,13 @@ def main():
                 menu_icons = load_icon_ids("menu_emoji_ids")
                 if (brand_icons or menu_icons) and not can_use_button_logos(api, identity, settings.admin_ids):
                     brand_icons, menu_icons = {}, {}
+                def ready():
+                    (ROOT / ".polling-ready").touch()
+
                 ShopBot(api, store, settings, identity["username"], sync,
                         brand_icons=brand_icons, menu_icons=menu_icons, executor=executor,
-                        bank_orders=BankOrders(store)).run(configuration_reloader(revision, identity["id"]))
+                        bank_orders=BankOrders(store)).run(configuration_reloader(revision, identity["id"]),
+                                                          on_ready=ready if INSTANCE_DIR else None)
         finally:
             store.close()
             catalog.close()

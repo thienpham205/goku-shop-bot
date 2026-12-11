@@ -9,7 +9,8 @@ from app.services.payments.sepay import Sepay
 
 
 APP_DIR = Path(__file__).resolve().parent
-ROOT = APP_DIR.parent
+INSTANCE_DIR = os.environ.get("GOKU_BOT_ROOT")
+ROOT = Path(INSTANCE_DIR).resolve() if INSTANCE_DIR else APP_DIR.parent
 DATA = ROOT / "data"
 DOTENV = ROOT / ".env"
 
