@@ -8,7 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener
 
-from supplier import NoRedirect
+from app.services.supplier import NoRedirect
 
 
 TOPUP_CODE = re.compile(r"\bTMSW?[0-9A-F]{12}\b", re.IGNORECASE)

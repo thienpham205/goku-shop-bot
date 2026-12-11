@@ -1,36 +1,34 @@
-import argparse
 import json
 import logging
-import os
 import re
 import sqlite3
-import sys
-from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
-from pathlib import Path
 from time import monotonic, sleep, time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from binance_topups import (BINANCE_CHANNELS, USDT_UNIT, BinanceError, BinanceTopups, binance_transfer_for,
-                            usdt_label, usdt_units)
-from bot_i18n import EN_ORDER_STATES, EN_TOPUP_STATES, LANGUAGES, MESSAGES, translator
-from catalog_navigation import BRAND_MARKERS, BRANDS, brand_sort_key, product_brand, search_text
-from sepay import Sepay, SepayError
-from sepay_orders import (BankOrders, MAX_TOPUP, MAX_WITHDRAWAL, QUOTE_SECONDS, STATES, TOPUP_STATES, VN_TIME,
-                          WITHDRAWAL_CODE, SupplierFundsUnavailable, fetch_qr_image, qr_details, transfer_for)
-from shop_store import ShopStore
-from supplier import (GROUPS, CatalogError, SupplierCatalog, SupplierProduct, accepts_quantity, fetch_balance, fetch_products,
-                      fulfill_order, purchase_fields, purchase_parameters, sale_cost, source_ref, valid_purchase_input)
+from app.bot.i18n import EN_ORDER_STATES, EN_TOPUP_STATES, LANGUAGES, MESSAGES, translator
+from app.bot.navigation import BRAND_MARKERS, BRANDS, brand_sort_key, product_brand, search_text
+from app.config import APP_DIR
+from app.services.payments.binance import (
+    BINANCE_CHANNELS, USDT_UNIT, BinanceError, binance_transfer_for, usdt_label, usdt_units,
+)
+from app.services.payments.sepay import SepayError
+from app.services.payments.sepay_orders import (
+    MAX_TOPUP, QUOTE_SECONDS, STATES, TOPUP_STATES, VN_TIME,
+    SupplierFundsUnavailable, fetch_qr_image, qr_details, transfer_for,
+)
+from app.services.supplier import (
+    GROUPS, CatalogError, SupplierProduct, accepts_quantity, fetch_balance, fetch_products,
+    fulfill_order, purchase_fields, purchase_parameters, sale_cost, source_ref, valid_purchase_input,
+)
 
 
-ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"
-BRAND_ICON_FILE = ROOT / "brand-icons.json"
+BRAND_ICON_FILE = APP_DIR / "assets" / "brand-icons.json"
 SKU = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 ORDER_ID = re.compile(r"[a-f0-9]{32}")
 LOG = logging.getLogger("shop")
@@ -41,76 +39,17 @@ SEARCH_TERM = re.compile(r"[a-z0-9][a-z0-9 ]{0,39}")
 CATALOG_BUTTON_LIMIT = 100
 CATALOG_MARKUP_BUDGET = 6000
 CATALOG_SEND_INTERVAL = 1.05
+CATALOG_FRESH_SECONDS = 60
 ADMIN_HELP = (
     "/product SKU | Giá Stars | Tên sản phẩm | Nhóm — Tạo hoặc cập nhật, nhóm có thể bỏ trống\n"
     "/restock SKU — Nhập kho, mỗi mã ở một dòng bên dưới lệnh\n"
     "/announce SKU — Đăng sản phẩm lên kênh\n"
     "/hide SKU — Ẩn sản phẩm\n"
     "/refund MA_DON — Yêu cầu hoàn Stars cho một đơn\n"
-    "/sync — Đồng bộ danh mục Canboso\n"
+    "/sync — Đồng bộ danh mục\n"
     "/sepay — Đối soát tiền vào SePay\n"
     "/sepay qr — Xem QR VietinBank đã liên kết"
 )
-
-
-def read_config():
-    dotenv = ROOT / ".env"
-    values = {}
-    if dotenv.exists():
-        for line in dotenv.read_text(encoding="utf-8-sig").splitlines():
-            key, separator, value = line.partition("=")
-            if separator and not key.lstrip().startswith("#"):
-                values[key.strip()] = value.strip()
-    values.update(os.environ)
-    return values
-
-
-@dataclass(frozen=True)
-class Settings:
-    token: str
-    admin_ids: frozenset
-    shop_name: str
-    announce_chat: str | int | None
-    support_username: str
-    test: bool
-    supplier_key: str = ""
-    sync_seconds: int = 900
-    sepay: Sepay | None = None
-    qr_account: str = ""
-    qr_bank: str = ""
-    qr_prefix: str = ""
-    binance: BinanceTopups | None = None
-
-    @classmethod
-    def load(cls):
-        values = read_config()
-        token = values.get("BOT_TOKEN", "").strip()
-        if not re.fullmatch(r"[0-9]+:[a-zA-Z0-9_-]+", token):
-            raise ValueError("Điền token của bot mới từ @BotFather vào BOT_TOKEN trong .env.")
-        try:
-            admins = frozenset(int(value) for value in values.get("ADMIN_IDS", "").split(",") if value.strip())
-        except ValueError:
-            raise ValueError("ADMIN_IDS phải là các ID số, phân cách bằng dấu phẩy.") from None
-        chat = values.get("ANNOUNCE_CHAT", "").strip()
-        if re.fullmatch(r"-?[0-9]+", chat):
-            chat = int(chat)
-        elif chat and not re.fullmatch(r"@[A-Za-z0-9_]{5,32}", chat):
-            raise ValueError("ANNOUNCE_CHAT phải là @username hoặc ID số của kênh.")
-        support = values.get("SUPPORT_USERNAME", "").strip().lstrip("@")
-        if support and not re.fullmatch(r"[A-Za-z0-9_]{5,32}", support):
-            raise ValueError("SUPPORT_USERNAME phải là username Telegram.")
-        name = values.get("SHOP_NAME", "").strip() or "Tiệm Mã Số"
-        test = values.get("TELEGRAM_TEST", "0") == "1"
-        seconds = values.get("CANBOSO_SYNC_SECONDS", "900").strip()
-        if not re.fullmatch(r"[0-9]{1,9}", seconds):
-            raise ValueError("CANBOSO_SYNC_SECONDS phải là số giây nguyên từ 0 trở lên.")
-        return cls(token, admins, name[:64], chat or None, support, test,
-                   values.get("CANBOSO_API_KEY", "").strip(), int(seconds),
-                   Sepay(values.get("SEPAY_API_TOKEN", "").strip(),
-                         values.get("SEPAY_BANK_ACCOUNT_ID", "").strip(),
-                         values.get("SEPAY_SANDBOX", "0") == "1"),
-                   values.get("SEPAY_QR_ACCOUNT", "").strip(), values.get("SEPAY_QR_BANK", "").strip(),
-                   values.get("SEPAY_QR_PREFIX", "").strip(), None if test else BinanceTopups.from_config(values))
 
 
 class TelegramError(Exception):
@@ -172,19 +111,22 @@ def keyboard(*rows):
     return {"inline_keyboard": list(rows)}
 
 
-def button(text, action):
-    return {"text": text, "callback_data": action}
+def button(text, action, *, icon=None):
+    entry = {"text": text, "callback_data": action}
+    if icon:
+        entry["icon_custom_emoji_id"] = icon
+    return entry
 
 
-def load_brand_icons():
+def load_icon_ids(section, *, keys=None):
     try:
         config = json.loads(BRAND_ICON_FILE.read_text(encoding="utf-8"))
-        return {key: icon for key, icon in config["emoji_ids"].items()
-                if key in BRANDS and isinstance(icon, str) and re.fullmatch(r"[0-9]{1,20}", icon)}
+        return {key: icon for key, icon in config.get(section, {}).items()
+                if (keys is None or key in keys) and isinstance(icon, str) and re.fullmatch(r"[0-9]{1,20}", icon)}
     except FileNotFoundError:
         return {}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        LOG.warning("Không đọc được cấu hình logo danh mục.")
+        LOG.warning("Không đọc được cấu hình emoji.")
         return {}
 
 
@@ -239,6 +181,7 @@ class CatalogMessage:
     footer: list
     offset: int
     total: int
+    message_id: int | None = None
 
     def text(self):
         count = sum(map(len, self.rows))
@@ -251,14 +194,15 @@ class CatalogMessage:
         first, second = self.rows[:middle], self.rows[middle:]
         next_offset = self.offset + sum(map(len, first))
         return (
-            CatalogMessage(self.heading, first, self.footer, self.offset, self.total),
+            CatalogMessage(self.heading, first, self.footer, self.offset, self.total, self.message_id),
             CatalogMessage(self.heading, second, self.footer, next_offset, self.total),
         )
 
 
 def catalog_row_size(row):
     return 12 + sum(16 + len(part["text"].encode()) + len(part["callback_data"].encode())
-                    + (12 if "icon_custom_emoji_id" in part else 0) for part in row)
+                    + (25 + len(part["icon_custom_emoji_id"]) if "icon_custom_emoji_id" in part else 0)
+                    for part in row)
 
 
 def catalog_markup_too_long(error, message):
@@ -274,12 +218,13 @@ class CatalogSync:
         self.future = None
         self.next_run = 0
         self.retry_until = 0
+        self.refresh_after = 0
         self.notify_chat = None
         self.paused = False
 
     def request(self, chat):
         if not self.key:
-            return "Điền CANBOSO_API_KEY rồi khởi động lại bot để đồng bộ."
+            return "Điền khóa API danh mục rồi khởi động lại bot để đồng bộ."
         if self.future is not None:
             self.notify_chat = chat
             return "Danh mục đang được đồng bộ."
@@ -287,7 +232,7 @@ class CatalogSync:
             return "API đang giới hạn lượt gọi. Giữ nguyên danh mục hiện tại trong thời gian chờ."
         self.notify_chat = chat
         self.future = self.executor.submit(fetch_products, self.key)
-        return "Đang tải danh mục từ Canboso…"
+        return "Đang đồng bộ danh mục…"
 
     def tick(self):
         if self.future is None:
@@ -299,22 +244,32 @@ class CatalogSync:
         try:
             products = self.future.result()
             self.catalog.save(products)
-            status = f"Đã cập nhật {len(products)} sản phẩm từ Canboso."
+            status = f"Đã cập nhật {len(products)} sản phẩm."
             self.paused = False
         except CatalogError as error:
             status = str(error)
             self.retry_until = monotonic() + error.retry_after
             self.paused = error.credentials_invalid
-            LOG.warning("Đồng bộ Canboso: %s", status)
+            LOG.warning("Lỗi đồng bộ danh mục: %s", status)
         self.next_run = max(monotonic() + self.seconds, self.retry_until)
         chat = self.notify_chat
         self.future = None
         self.notify_chat = None
         return (chat, status) if chat is not None else None
 
+    def request_refresh(self):
+        if self.future is not None:
+            return True
+        now = monotonic()
+        if not self.key or self.paused or now < max(self.retry_until, self.refresh_after):
+            return False
+        self.refresh_after = now + 10
+        self.request(None)
+        return True
+
     def checkout_snapshot(self):
         fetched, products = self.catalog.load()
-        if fetched and time() - fetched <= 60:
+        if fetched and time() - fetched <= CATALOG_FRESH_SECONDS:
             return fetched, products
         if self.future is not None or self.paused or monotonic() < self.retry_until:
             raise CatalogError("Chưa thể cập nhật danh mục để kiểm tra giá.")
@@ -330,14 +285,17 @@ class CatalogSync:
 
 
 class ShopBot:
-    def __init__(self, api, store, settings, username, sync=None, *, brand_icons=None, executor=None, bank_orders=None):
+    def __init__(self, api, store, settings, username, sync=None, *,
+                 brand_icons=None, menu_icons=None, executor=None, bank_orders=None):
         self.api = api
         self.store = store
         self.settings = settings
         self.username = username
         self.sync = sync
         self.brand_icons = brand_icons or {}
+        self.menu_icons = menu_icons or {}
         self.catalog_deliveries = {}
+        self.catalog_refreshes = {}
         self.executor = executor
         self.sepay_lookup = None
         self.bank_orders = bank_orders
@@ -372,27 +330,53 @@ class ShopBot:
 
     def home(self, chat, message_id=None, *, language_changed=False):
         t = translator(self.store.language(chat))
+
+        def menu_button(key, action=None, *, url=None):
+            text = t(key)
+            icon = self.menu_icons.get(key)
+            label = text.partition(" ")[2] if icon else text
+            if url:
+                entry = {"text": label, "url": url}
+                if icon:
+                    entry["icon_custom_emoji_id"] = icon
+                return entry
+            return button(label, action, icon=icon)
+
+        help_buttons = [menu_button("warranty", "warranty")]
+        if self.settings.support_username:
+            help_buttons.insert(0, menu_button("support", url=f"https://t.me/{self.settings.support_username}"))
         rows = [
-            [button(t("shop"), "shop:0")],
-            [button(t("profile"), "profile"), button(t("orders"), "orders")],
-            [button(t("support"), "support"), button(t("warranty"), "warranty")],
-            [button(t("language"), "lang")],
+            [menu_button("shop", "shop:0")],
+            [menu_button("profile", "profile"), menu_button("orders", "orders")],
+            help_buttons,
+            [menu_button("language", "lang")],
         ]
         if self.bank_orders:
-            rows.insert(1, [button(t("wallet"), "wallet")])
+            rows.insert(1, [menu_button("wallet", "wallet")])
         if chat in self.settings.admin_ids:
-            rows.append([button(t("sepay_admin"), "sepay")])
-        text = f"🛍 <b>{escape(self.settings.shop_name)}</b>"
+            rows.append([menu_button("sepay_admin", "sepay")])
+        text = f"{self.menu_emoji('shop', '🛍')} <b>{escape(self.settings.shop_name)}</b>"
+        if self.settings.welcome:
+            text += "\n\n" + escape(self.settings.welcome)
         if language_changed:
             text += f"\n\n{t('language_saved')}"
         self.show(chat, text, rows, message_id, parse_mode="HTML")
 
-    def show_catalog_message(self, chat, message, message_id=None):
-        self.show(chat, message.text(), message.rows + message.footer, message_id, parse_mode="HTML")
+    def menu_emoji(self, key, fallback):
+        icon = self.menu_icons.get(key)
+        return f'<tg-emoji emoji-id="{icon}">{fallback}</tg-emoji>' if icon else fallback
 
-    def deliver_catalog(self, chat, text, rows, footer, message_id=None):
+    def show_catalog_message(self, chat, message):
+        footer = [
+            [{**entry, "callback_data": entry["callback_data"].replace(":0:0:", f":{message.offset}:0:", 1)}
+             if entry["callback_data"].startswith("rs:") else entry for entry in row]
+            for row in message.footer
+        ]
+        self.show(chat, message.text(), message.rows + footer, message.message_id, parse_mode="HTML")
+
+    def deliver_catalog(self, chat, text, rows, footer, message_id=None, *, split_on_size=True, refresh_offset=None):
         limit = CATALOG_BUTTON_LIMIT - sum(map(len, footer))
-        budget = CATALOG_MARKUP_BUDGET - sum(map(catalog_row_size, footer))
+        budget = CATALOG_MARKUP_BUDGET - sum(map(catalog_row_size, footer)) if split_on_size else float("inf")
         batches = [[]]
         count = 0
         size = 0
@@ -411,10 +395,13 @@ class ShopBot:
         for batch in batches:
             messages.append(CatalogMessage(text, batch, footer, sent_count, total))
             sent_count += sum(map(len, batch))
+        if refresh_offset is not None:
+            selected = next(message for message in reversed(messages) if message.offset <= refresh_offset)
+            messages = deque([selected])
         delay = CATALOG_SEND_INTERVAL
-        first = messages.popleft()
+        first = replace(messages.popleft(), message_id=message_id)
         try:
-            self.show_catalog_message(chat, first, message_id)
+            self.show_catalog_message(chat, first)
         except TelegramError as error:
             if catalog_markup_too_long(error, first):
                 messages.extendleft(reversed(first.split()))
@@ -455,6 +442,34 @@ class ShopBot:
                 del self.catalog_deliveries[chat]
         return bool(self.catalog_deliveries)
 
+    def refresh_source_listing(self, chat, message_id, listing, offset):
+        if self.sync is None:
+            return
+        fetched, _ = self.sync.catalog.load()
+        if fetched and time() - fetched <= CATALOG_FRESH_SECONDS:
+            self.source_listing(chat, *listing, message_id=message_id, refresh_offset=offset)
+        elif self.sync.request_refresh():
+            self.catalog_refreshes[chat, message_id] = (listing, offset, fetched)
+        else:
+            self.source_listing(chat, *listing, message_id=message_id, refresh_offset=offset, refresh_failed=True)
+
+    def process_catalog_sync(self):
+        if self.sync is None:
+            return
+        notice = self.sync.tick()
+        if notice:
+            self.send(*notice)
+        if self.sync.future is not None or not self.catalog_refreshes:
+            return
+        fetched, _ = self.sync.catalog.load()
+        refreshes, self.catalog_refreshes = self.catalog_refreshes, {}
+        for (chat, message_id), (listing, offset, previous) in refreshes.items():
+            try:
+                self.source_listing(chat, *listing, message_id=message_id,
+                                    refresh_offset=offset, refresh_failed=fetched == previous)
+            except TelegramError as error:
+                LOG.warning("Không cập nhật được tin nhắn danh mục (%s)", error.code)
+
     def catalog_groups(self, chat, message_id=None):
         local = self.store.products(limit=-1, in_stock=True)
         if self.sync and not local:
@@ -479,8 +494,9 @@ class ShopBot:
         products = self.store.products(category_id=category_id, limit=-1, in_stock=True)
         rows = []
         for product in products:
-            label = f"{product['price']} ⭐ · 📦 {product['stock']}"
-            rows.append([button(f"{product['name']} · {label}", f"item:{product['sku']}")])
+            icon = self.brand_icons.get(product_brand(product["name"]))
+            label = f"{product['name']} · {product['price']} ⭐ · 📦 {product['stock']}"
+            rows.append([button(label, f"item:{product['sku']}", icon=icon)])
         footer = []
         if self.store.categories():
             footer.append([button(t("groups_back"), "shop:0")])
@@ -518,18 +534,14 @@ class ShopBot:
             rows.append([button(t("by_brand"), "source")])
             self.show(chat, f"<b>{t('product_types')}</b>", rows, message_id, parse_mode="HTML")
             return
-        brand_counts = Counter(product_brand(product.name) for product in products)
-        brands = sorted(brand_counts, key=brand_sort_key)
+        brands = sorted({product_brand(product.name) for product in products}, key=brand_sort_key)
         brand_buttons = []
         for key in brands:
-            name = t("group_other") if key == "other" else BRANDS[key]
-            title = f"{name} · {brand_counts[key]}"
-            if key not in self.brand_icons:
+            title = t("group_other") if key == "other" else BRANDS[key]
+            icon = self.brand_icons.get(key)
+            if not icon:
                 title = f"{BRAND_MARKERS.get(key, '🔹')} {title}"
-            entry = button(title, f"sl:b:0:0:{key}")
-            if key in self.brand_icons:
-                entry["icon_custom_emoji_id"] = self.brand_icons[key]
-            brand_buttons.append(entry)
+            brand_buttons.append(button(title, f"b:{key}", icon=icon))
         rows = [brand_buttons[index:index + 3] for index in range(0, len(brand_buttons), 3)]
         footer = []
         if products:
@@ -540,20 +552,19 @@ class ShopBot:
         if chat in self.settings.admin_ids:
             final_row.append(button(t("sync"), "sync"))
         footer.append(final_row)
-        heading = f"<b>{t('catalog_title')}</b>"
         if fetched is None:
-            text = f"{heading}\n\n{t('catalog_empty')}"
+            text = t("catalog_empty")
         else:
             updated = datetime.fromtimestamp(fetched, timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
-            details = t("catalog_summary", count=len(products), brands=len(brands), updated=updated)
-            text = f"{heading}\n{details}"
-        self.deliver_catalog(chat, text, rows, footer, message_id)
+            text = t("catalog_summary", count=len(products), brands=len(brands), updated=updated)
+        self.deliver_catalog(chat, text, rows, footer, message_id, split_on_size=False)
 
-    def source_listing(self, chat, view, key, message_id=None):
+    def source_listing(self, chat, view, key, message_id=None, *, refresh_offset=None, refresh_failed=False):
         if self.sync is None:
             return
         t = translator(self.store.language(chat))
-        self.catalog_deliveries.pop(chat, None)
+        if refresh_offset is None:
+            self.catalog_deliveries.pop(chat, None)
         _, stock = self.source_stock()
         if view == "b":
             results = [entry for entry in stock if product_brand(entry[0].name) == key]
@@ -573,6 +584,10 @@ class ShopBot:
         footer = [button(t("catalog_back"), back)]
         if view == "q":
             footer.append(button(t("search_again"), "sourcefind"))
+        refresh_icon = self.menu_icons.get("refresh")
+        refresh = button(t("refresh_products") if refresh_icon else f"🔄 {t('refresh_products')}",
+                         f"rs:{view}:0:0:{key}", icon=refresh_icon)
+        footer_rows = [footer, [refresh]]
         rows = []
         for item, count in results:
             detail = f"si:{source_ref(item.product_id)}"
@@ -580,17 +595,21 @@ class ShopBot:
             if len(f"{detail}:{return_path}") <= 64:
                 detail = f"{detail}:{return_path}"
             name = item.name if len(item.name) <= 31 else item.name[:30].rstrip() + "…"
-            rows.append([button(f"{item.compact_price()} · 📦 {count} · {name}", detail)])
-        multi_message = (len(rows) + len(footer) > CATALOG_BUTTON_LIMIT
-                         or sum(map(catalog_row_size, rows)) + catalog_row_size(footer) > CATALOG_MARKUP_BUDGET)
+            icon = self.brand_icons.get(product_brand(item.name))
+            rows.append([button(f"{name} | {item.compact_price()} | 📦 {count}", detail, icon=icon)])
+        multi_message = (len(rows) + sum(map(len, footer_rows)) > CATALOG_BUTTON_LIMIT
+                         or sum(map(catalog_row_size, rows + footer_rows)) > CATALOG_MARKUP_BUDGET)
         if multi_message:
             footer[0] = button(t("catalog_back"), f"{back}new")
             for row in rows:
                 row[0]["callback_data"] = row[0]["callback_data"].split(":sl:", 1)[0]
-        text = f"<b>{escape(heading)}</b>\n{t('items_in_stock', count=len(results))}"
+        stock_icon = self.menu_emoji("stock", "📊") + " " if self.menu_icons.get("stock") else ""
+        text = f"<b>{escape(heading)}</b>\n{stock_icon}{t('items_in_stock', count=len(results))}"
         if not results:
             text += f"\n\n{t('no_results')}"
-        self.deliver_catalog(chat, text, rows, [footer], message_id)
+        if refresh_failed:
+            text += f"\n{t('refresh_products_unavailable')}"
+        self.deliver_catalog(chat, text, rows, footer_rows, message_id, refresh_offset=refresh_offset)
 
     def source_detail(self, chat, reference, back="source", message_id=None, *, expanded=False, prompt_quantity=True):
         if self.sync is None:
@@ -878,60 +897,17 @@ class ShopBot:
         crypto_channels = [channel for channel in BINANCE_CHANNELS
                            if (binance and binance.ready(channel)) or chat in self.settings.admin_ids]
         rows.extend([button(t(channel), f"bt:{channel}")] for channel in crypto_channels)
-        rows.append([button(t("withdraw"), "withdraw")])
         for row in self.bank_orders.topups(chat):
             if row["state"] in {"pending", "review"}:
                 expired = row["state"] == "pending" and row["created"] + QUOTE_SECONDS <= time()
                 state = t("expired") if expired else states[row["state"]]
                 amount = usdt_label(row["crypto_units"]) if row["channel"] in BINANCE_CHANNELS else vnd(row["amount"])
                 rows.append([button(f"{row['code']} · {amount} · {state}", f"wt:{row['code']}")])
-        for row in self.bank_orders.withdrawals(chat):
-            state = t(f"withdraw_{row['state']}")
-            rows.append([button(f"{row['code']} · {vnd(row['amount'])} · {state}", f"wdr:{row['code']}")])
         rows.append([button(t("wallet_refresh"), "walletrefresh"), button(t("menu"), "home")])
         if type(message_id) is int:
             self.show(chat, "\n".join(lines), rows, message_id, parse_mode="HTML")
         else:
             self.send(chat, "\n".join(lines), parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
-
-    def prompt_withdrawal(self, chat):
-        t = translator(self.store.language(chat))
-        if not self.bank_orders:
-            self.send(chat, t("wallet_unavailable"))
-            return
-        self.send(chat, t("withdraw_prompt"), protect_content=True, reply_markup={"force_reply": True})
-
-    def request_withdrawal(self, chat, message_id, text):
-        t = translator(self.store.language(chat))
-        if not self.bank_orders:
-            return
-        try:
-            amount, bank, account, holder = (part.strip() for part in text.split("|"))
-            if not re.fullmatch(r"[0-9]{1,9}|[0-9]{1,3}(?:[.,][0-9]{3}){1,2}", amount):
-                raise ValueError
-            if not bank.isprintable() or not holder.isprintable():
-                raise ValueError
-            status, row = self.bank_orders.request_withdrawal(
-                chat, message_id, int(amount.replace(".", "").replace(",", "")), bank, account, holder
-            )
-        except ValueError:
-            self.send(chat, t("withdraw_invalid", max=vnd(MAX_WITHDRAWAL)))
-            return
-        if status == "balance":
-            self.send(chat, t("withdraw_balance", balance=vnd(self.bank_orders.balance(chat))), protect_content=True)
-            return
-        self.withdrawal_status(chat, row["code"])
-
-    def withdrawal_status(self, chat, code):
-        t = translator(self.store.language(chat))
-        row = self.bank_orders.withdrawal(code, chat) if self.bank_orders else None
-        if row is None:
-            self.send(chat, t("withdraw_missing"))
-            return
-        state = t(f"withdraw_{row['state']}")
-        balance = vnd(self.bank_orders.balance(chat))
-        text = f"{code} · {vnd(row['amount'])}\n{state}\n{t('wallet_balance')} {balance}"
-        self.send(chat, text, protect_content=True, reply_markup=keyboard([button(t("your_wallet"), "wallet")]))
 
     def prompt_topup(self, chat):
         t = translator(self.store.language(chat))
@@ -1049,8 +1025,6 @@ class ShopBot:
         text = f"{code} · {payment}\n{status}"
         if row["state"] == "credited":
             text += f"\n{t('wallet_balance')} {vnd(self.bank_orders.balance(chat))}."
-        if row["state"] == "review":
-            text += f"\n{t('topup_review')}"
         self.send(chat, text, protect_content=True, reply_markup=keyboard(*rows))
 
     def send_receiver_qr(self, chat):
@@ -1108,7 +1082,7 @@ class ShopBot:
         text = f"{code} · {status}"
         if order["state"] == "review" and order["attempts"] > 0 and order["transaction_id"]:
             text += f"\n{t('bank_payment_review', amount=vnd(order['amount']))}"
-        self.send(chat, f"{text}\n{t('order_support')}")
+        self.send(chat, text)
 
     def source_search(self, chat, query=""):
         key = search_text(query)[:40].strip()
@@ -1312,26 +1286,17 @@ class ShopBot:
         else:
             self.send(chat, text, parse_mode="HTML", protect_content=True)
 
-    def support(self, chat, text):
-        t = translator(self.store.language(chat))
+    def support(self, chat):
         if self.settings.support_username:
+            t = translator(self.store.language(chat))
             self.send(chat, t("contact_support", user=self.settings.support_username))
-            return
-        if not text:
-            self.send(chat, t("support_help"))
-            return
-        sent = False
-        for admin_id in self.settings.admin_ids:
-            try:
-                self.send(admin_id, f"Hỗ trợ thanh toán từ Telegram ID {chat}\n\n{text[:2000]}",
-                          reply_markup=keyboard([{"text": "Mở chat với khách", "url": f"tg://user?id={chat}"}]))
-                sent = True
-            except TelegramError as error:
-                LOG.warning("Lỗi chuyển yêu cầu hỗ trợ (%s)", error.code)
-        self.send(chat, t("support_sent" if sent else "support_error"))
 
     def warranty(self, chat):
-        self.send(chat, translator(self.store.language(chat))("warranty_help"))
+        t = translator(self.store.language(chat))
+        text = t("warranty_help")
+        if self.settings.support_username:
+            text += "\n" + t("contact_support", user=self.settings.support_username)
+        self.send(chat, text)
 
     def precheckout(self, query):
         ok = (not self.bank_orders and query["currency"] == "XTR" and bool(self.settings.admin_ids)
@@ -1346,12 +1311,19 @@ class ShopBot:
     def callback(self, query):
         message = query.get("message", {})
         chat = query["from"]["id"]
-        self.api.call("answerCallbackQuery", callback_query_id=query["id"])
-        if message.get("chat", {}).get("id") != chat:
-            return
-        self.store.remember_customer(query["from"])
+        private_message = message.get("chat", {}).get("id") == chat
         action, _, value = query.get("data", "").partition(":")
         message_id = None if message.get("photo") else message.get("message_id")
+        refresh = parse_source_listing(value) if action == "rs" and private_message and type(message_id) is int else None
+        toast = ({"text": translator(self.store.language(chat))("refresh_products_loading")} if refresh else {})
+        self.api.call("answerCallbackQuery", callback_query_id=query["id"], **toast)
+        if not private_message:
+            return
+        self.store.remember_customer(query["from"])
+        if refresh:
+            self.refresh_source_listing(chat, message_id, refresh, int(value.split(":", 2)[1]))
+            return
+        self.catalog_refreshes.pop((chat, message_id), None)
         if action == "home":
             self.home(chat, message_id)
         elif action == "lang":
@@ -1387,16 +1359,12 @@ class ShopBot:
             self.wallet(chat, message_id)
         elif action == "topup":
             self.prompt_topup(chat)
-        elif action == "withdraw":
-            self.prompt_withdrawal(chat)
-        elif action == "wdr" and WITHDRAWAL_CODE.fullmatch(value):
-            self.withdrawal_status(chat, value)
         elif action == "bt" and value in BINANCE_CHANNELS:
             self.prompt_crypto_topup(chat, value)
         elif action in {"wt", "wr"} and TOPUP_ID.fullmatch(value):
             self.topup_status(chat, value, resend=action == "wr")
         elif action == "support":
-            self.support(chat, "")
+            self.support(chat)
         elif action == "warranty":
             self.warranty(chat)
         elif action in {"source", "sourceopen", "sourcenew"}:
@@ -1407,6 +1375,8 @@ class ShopBot:
             self.source_catalog(chat, target, by_type=True)
         elif action == "sourcefind":
             self.source_search(chat)
+        elif action == "b" and value in BRANDS:
+            self.source_listing(chat, "b", value, message_id)
         elif action in {"sl", "slnew"}:
             listing = parse_source_listing(value)
             if listing:
@@ -1474,10 +1444,6 @@ class ShopBot:
         replied = message.get("reply_to_message", {})
         sender = replied.get("from", {})
         bot_reply = sender.get("is_bot") and sender.get("username", "").casefold() == self.username.casefold()
-        if (text and not text.startswith("/") and bot_reply and replied.get("text") in MESSAGES["withdraw_prompt"]
-                and type(message.get("message_id")) is int):
-            self.request_withdrawal(chat, message["message_id"], text)
-            return
         crypto_prompt = self.crypto_topup_prompts.get(chat)
         if (text and not text.startswith("/") and crypto_prompt and crypto_prompt[1] > monotonic()
                 and (not replied or (bot_reply and replied.get("message_id") == crypto_prompt[2]))):
@@ -1523,8 +1489,6 @@ class ShopBot:
             self.purchases(chat, args)
         elif command == "/vi":
             self.wallet(chat)
-        elif command == "/rut":
-            self.prompt_withdrawal(chat)
         elif command == "/nap":
             if args:
                 self.create_topup(chat, args)
@@ -1536,8 +1500,6 @@ class ShopBot:
             self.crypto_topup_prompts.pop(chat, None)
             t = translator(self.store.language(chat))
             self.send(chat, t("purchase_cancelled" if cancelled_purchase else "topup_cancelled"))
-        elif command == "/paysupport":
-            self.support(chat, args)
         elif command == "/warranty":
             self.warranty(chat)
         elif command == "/id":
@@ -1579,14 +1541,6 @@ class ShopBot:
                 self.bank_orders.topup_notified(deposit["code"], False)
             else:
                 self.bank_orders.topup_notified(deposit["code"], True)
-        withdrawal = self.bank_orders.withdrawal_notice()
-        if withdrawal:
-            try:
-                self.withdrawal_status(withdrawal["buyer"], withdrawal["code"])
-            except TelegramError:
-                self.bank_orders.withdrawal_notified(withdrawal["code"], False)
-            else:
-                self.bank_orders.withdrawal_notified(withdrawal["code"], True)
         job = self.bank_orders.next_job()
         if job:
             if job.get("kind") == "topup" and job["channel"] in BINANCE_CHANNELS:
@@ -1627,11 +1581,16 @@ class ShopBot:
             self.store.record_notice(charge, sent=True)
         return True
 
-    def run(self):
+    def run(self, reload_settings=None):
         offset = 0
         poll_timeout = 0
         while True:
             try:
+                if reload_settings is not None:
+                    settings = reload_settings(self.settings)
+                    if settings.token != self.settings.token:
+                        self.api = Telegram(settings)
+                    self.settings = settings
                 updates = self.api.call("getUpdates", offset=offset, timeout=poll_timeout, limit=30, request_timeout=15,
                                         allowed_updates=["message", "callback_query", "pre_checkout_query"])
                 # A checkout has a short response deadline even when the update queue is busy.
@@ -1645,13 +1604,10 @@ class ShopBot:
                 bank_pending = self.process_bank_work()
                 poll_timeout = 0 if self.process_payment_work() else 8
                 sepay_pending = self.process_sepay_lookup()
+                self.process_catalog_sync()
                 catalog_pending = self.process_catalog_work()
-                if (bank_pending or sepay_pending or catalog_pending) and poll_timeout:
+                if (bank_pending or sepay_pending or catalog_pending or self.catalog_refreshes) and poll_timeout:
                     poll_timeout = 1
-                if self.sync:
-                    notice = self.sync.tick()
-                    if notice:
-                        self.send(*notice)
             except TelegramError as error:
                 if error.code in {401, 404, 409}:
                     raise
@@ -1666,75 +1622,3 @@ class ShopBot:
             self.update(update)
         except TelegramError as error:
             LOG.warning("Telegram chưa thực hiện được yêu cầu (%s)", error.code)
-
-
-def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    parser = argparse.ArgumentParser(description="Cửa hàng Telegram")
-    parser.add_argument("--sync-products", action="store_true", help="Đồng bộ danh mục Canboso và thoát")
-    args = parser.parse_args()
-    try:
-        if args.sync_products:
-            products = fetch_products(read_config().get("CANBOSO_API_KEY", "").strip())
-            DATA.mkdir(exist_ok=True)
-            catalog = SupplierCatalog(DATA / "canboso.sqlite3")
-            try:
-                catalog.save(products)
-            finally:
-                catalog.close()
-            LOG.info("Đã cập nhật %s sản phẩm từ Canboso.", len(products))
-            return 0
-        settings = Settings.load()
-        api = Telegram(settings)
-        identity = api.call("getMe")
-        api.call("setMyCommands", commands=[
-            {"command": "start", "description": "Mở cửa hàng"},
-            {"command": "shop", "description": "Danh mục sản phẩm"},
-            {"command": "search", "description": "Tìm sản phẩm theo tên"},
-            {"command": "orders", "description": "Đơn hàng và mã đã mua"},
-            {"command": "vi", "description": "Xem số dư ví"},
-            {"command": "nap", "description": "Nạp vào ví qua SePay"},
-            {"command": "rut", "description": "Yêu cầu rút tiền từ ví"},
-            {"command": "lang", "description": "Ngôn ngữ / Language"},
-            {"command": "paysupport", "description": "Hỗ trợ thanh toán"},
-        ])
-        DATA.mkdir(exist_ok=True)
-        path = DATA / (f"shop-test-{identity['id']}.sqlite3" if settings.test else f"shop-{identity['id']}.sqlite3")
-        catalog = SupplierCatalog(DATA / "canboso.sqlite3")
-        store = ShopStore(path)
-        try:
-            LOG.info("@%s đã chạy. Ctrl+C để dừng.", identity["username"])
-            if not settings.admin_ids:
-                LOG.info("Gửi /id trong chat với bot rồi điền ADMIN_IDS vào .env và khởi động lại.")
-            with ThreadPoolExecutor(max_workers=3) as executor:
-                sync = CatalogSync(catalog, executor, settings.supplier_key, settings.sync_seconds)
-                brand_icons = load_brand_icons()
-                if brand_icons and not can_use_button_logos(api, identity, settings.admin_ids):
-                    brand_icons = {}
-                ShopBot(api, store, settings, identity["username"], sync,
-                        brand_icons=brand_icons, executor=executor,
-                        bank_orders=BankOrders(store)).run()
-        finally:
-            store.close()
-            catalog.close()
-    except KeyboardInterrupt:
-        LOG.info("Đã dừng bot.")
-    except ValueError as error:
-        LOG.error("%s", error)
-        return 1
-    except CatalogError as error:
-        LOG.error("%s", error)
-        return 1
-    except TelegramError as error:
-        if error.code == 409:
-            LOG.error("Token đang chạy ở phiên khác hoặc có webhook. Dùng token của bot mới, hoặc dừng phiên cũ.")
-        else:
-            LOG.error("Không kết nối được Bot API (%s). Kiểm tra token và kết nối mạng.", error.code)
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(encoding="utf-8")
-    raise SystemExit(main())

@@ -7,12 +7,13 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from binance_topups import BinanceError, BinanceTopups, binance_transfer_for, usdt_label
-from bot import Settings, ShopBot
-from sepay_orders import QUOTE_SECONDS, BankOrders
-from shop_store import ShopStore
-from test_shop import FakeTelegram
-from test_wallet import InlineExecutor
+from app.services.payments.binance import BinanceError, BinanceTopups, binance_transfer_for, usdt_label
+from app.bot.handlers import ShopBot
+from app.config import Settings
+from app.services.payments.sepay_orders import QUOTE_SECONDS, BankOrders
+from app.services.shop import ShopStore
+from tests.test_shop import FakeTelegram
+from tests.test_wallet import InlineExecutor
 
 
 class TelegramWithMessageIds(FakeTelegram):
@@ -37,7 +38,7 @@ class BinanceTopupTests(TestCase):
     def click(self, data):
         self.bot.callback({"id": "mock", "from": {"id": 101}, "message": {"chat": self.chat, "message_id": 12}, "data": data})
 
-    @patch("binance_topups.build_opener")
+    @patch("app.services.payments.binance.build_opener")
     def test_signed_request_and_bep20_address_from_binance(self, opener):
         get = opener.return_value.open
         get.side_effect = [
@@ -102,7 +103,7 @@ class BinanceTopupTests(TestCase):
         with patch.object(self.binance, "history", return_value=wrong):
             self.assertIsNone(binance_transfer_for(self.binance, row))
         late = row["created"] + QUOTE_SECONDS
-        with patch("binance_topups.time", return_value=late + 1), patch.object(self.binance, "history", return_value=[data | {"insertTime": late * 1000}]):
+        with patch("app.services.payments.binance.time", return_value=late + 1), patch.object(self.binance, "history", return_value=[data | {"insertTime": late * 1000}]):
             transfer = binance_transfer_for(self.binance, row)
         self.orders.record_topup(row["code"], transfer, channel="sepay")
         self.assertEqual(self.orders.topup(row["code"], 101)["state"], "pending")

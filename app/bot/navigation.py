@@ -10,7 +10,8 @@ def search_text(value):
 
 BRAND_NAMES = {
     "ChatGPT": r"chat ?gpt|gpt (?:go|plus|pro|business|trial)",
-    "Gemini": r"gemini|antigravity|google (?:ai|ultra)|veo ?[34]",
+    "Gemini": r"gemini|google (?:ai|ultra)|veo ?[34]",
+    "Antigravity": r"antigravity",
     "Canva": r"canva",
     "CapCut": r"cap ?cut",
     "Netflix": r"netflix",
@@ -20,7 +21,8 @@ BRAND_NAMES = {
     "Google One": r"google one",
     "Adobe": r"adobe",
     "AdGuard": r"adguard",
-    "Apple": r"apple (?:id|music)|icloud",
+    "Apple": r"apple (?:id|music)",
+    "iCloud": r"i ?cloud",
     "AutoDesk": r"autodesk",
     "AWS": r"aws",
     "Brain.fm": r"brain ?fm",
@@ -106,8 +108,8 @@ FEATURED_BRANDS = ("chatgpt", "gemini", "canva", "capcut", "netflix", "youtube")
 BRANDS["other"] = "Khác"
 
 BRAND_MARKERS = {
-    "chatgpt": "✳️", "gemini": "✦", "canva": "🎨", "capcut": "✂️", "netflix": "🎬", "youtube": "▶️",
-    "adguard": "🛡️", "adobe": "🔺", "apple": "🍎", "autodesk": "📐", "aws": "☁️", "brain_fm": "🎧",
+    "chatgpt": "✳️", "gemini": "✦", "antigravity": "🌈", "canva": "🎨", "capcut": "✂️", "netflix": "🎬", "youtube": "▶️",
+    "adguard": "🛡️", "adobe": "🔺", "apple": "🍎", "icloud": "☁️", "autodesk": "📐", "aws": "☁️", "brain_fm": "🎧",
     "claude": "☀️", "codex": "⌨️", "coursera": "🎓", "crunchyroll": "🍥", "cursor": "◈", "deepseek": "🐋",
     "discord": "🎮", "dreamina": "💫", "duolingo": "🦉", "elevenlabs": "🎙️", "elser_ai": "🎞️", "expressvpn": "🛡️",
     "facebook": "🔵", "figma": "🖍️", "flora_ai": "🌿", "fpt_play": "🟠", "freepik": "🖼️", "galaxy_play": "🌌",

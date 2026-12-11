@@ -11,11 +11,12 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from bot import CatalogSync, Settings, ShopBot
-from sepay_orders import BankOrders, QUOTE_SECONDS, VN_TIME, SupplierFundsUnavailable
-from shop_store import ShopStore
-from supplier import AWAITING_SUPPLIER_FUNDS, GGPAY_PRODUCT_ID, Fulfillment, SupplierProduct, source_ref
-from test_shop import FakeTelegram
+from app.bot.handlers import CatalogSync, ShopBot
+from app.config import Settings
+from app.services.payments.sepay_orders import BankOrders, QUOTE_SECONDS, VN_TIME, SupplierFundsUnavailable
+from app.services.shop import ShopStore
+from app.services.supplier import AWAITING_SUPPLIER_FUNDS, GGPAY_PRODUCT_ID, Fulfillment, SupplierProduct, source_ref
+from tests.test_shop import FakeTelegram
 
 
 class InlineExecutor:
@@ -56,8 +57,8 @@ class WalletTests(TestCase):
                                     "reply_to_message": {"message_id": prompt_id,
                                                          "from": {"is_bot": True, "username": "ExampleBot"}}}})
 
-    @patch("bot.fetch_balance", return_value=10_000)
-    @patch("bot.fetch_qr_image")
+    @patch("app.bot.handlers.fetch_balance", return_value=10_000)
+    @patch("app.bot.handlers.fetch_qr_image")
     def test_supplier_shortage_stops_both_customer_payment_methods(self, qr, _):
         self.bot.settings = replace(self.bot.settings, test=False)
         self.bot.sync.checkout_snapshot = self.bot.sync.catalog.load
@@ -99,7 +100,7 @@ class WalletTests(TestCase):
         self.assertEqual(self.orders.get(order["code"], 200)["state"], "fulfilled")
         self.assertEqual(self.orders.notice()["code"], order["code"])
 
-    @patch("bot.fetch_qr_image", return_value=b"png")
+    @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
     def test_ggpay_public_flow_uses_selected_quantity_in_both_payment_methods(self, fetch):
         self.product = replace(self.product, product_id=GGPAY_PRODUCT_ID, amount="200000", available=5)
         ref = source_ref(self.product.product_id)
@@ -150,7 +151,7 @@ class WalletTests(TestCase):
         self.assertEqual(orders[2]["state"], "paid")
         self.assertEqual(len(self.orders.history(200)), 2)
 
-    @patch("bot.fetch_qr_image", return_value=b"png")
+    @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
     def test_upgrade_button_collects_identifier_and_quotes_exact_bank_price(self, fetch):
         self.product = replace(self.product, name="Locket Gold", group="upgrade_account", amount="60000",
                                purchase_requirements={"customerAccounts": True})
@@ -213,7 +214,7 @@ class WalletTests(TestCase):
         self.orders.finish(poll, Fulfillment("fulfilled", provider_code="SLOT1234"))
         self.assertEqual(self.orders.history(200)[0]["state"], "fulfilled")
 
-    @patch("bot.fetch_qr_image", return_value=b"png")
+    @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
     def test_language_switch_persists_and_localizes_checkout(self, _):
         self.message("/lang")
         choices = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
@@ -227,7 +228,8 @@ class WalletTests(TestCase):
             self.assertEqual(reopened.language(200), "en")
             self.assertEqual(reopened.language(201), "vi")
         self.message("/shop")
-        self.assertIn("Canboso catalog", self.api.sent("sendMessage")[-1]["text"])
+        self.assertIn("products", self.api.sent("sendMessage")[-1]["text"])
+        self.assertNotIn("Canboso", self.api.sent("sendMessage")[-1]["text"])
         self.bot.source_detail(200, source_ref(self.product.product_id), message_id=19)
         card = self.api.sent("editMessageText")[-1]
         self.assertIn("Price: 40.000 ₫ · In stock: 3", card["text"])
@@ -243,7 +245,7 @@ class WalletTests(TestCase):
         self.message("/vi")
         self.assertIn("Số dư ví", self.api.sent("sendMessage")[-1]["text"])
 
-    @patch("bot.fetch_qr_image", return_value=b"png")
+    @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
     def test_localized_force_replies_work_after_language_switch(self, _):
         self.click("lang:en")
         self.click("sourcefind")
@@ -263,12 +265,12 @@ class WalletTests(TestCase):
         self.assertIn("Kết quả tìm", self.api.sent("sendMessage")[-1]["text"])
         reply(topup, "50,000")
         self.assertEqual(self.orders.topups(200)[0]["amount"], 50_000)
-        self.assertIn("Nạp vào ví qua SePay", self.api.sent("sendPhoto")[-1]["caption"])
+        self.assertIn("Nạp tiền", self.api.sent("sendPhoto")[-1]["caption"])
 
-    @patch("bot.fetch_qr_image", return_value=b"png")
+    @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
     def test_wallet_topup_from_telegram_prompt_polls_and_credits_once(self, fetch):
         self.message("/vi")
-        self.assertIn("Nạp vào ví", self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]["text"])
+        self.assertEqual(self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]["text"], "Nạp tiền")
         self.click("topup")
         self.assertTrue(self.api.sent("sendMessage")[-1]["reply_markup"]["force_reply"])
         self.message("50.500")
@@ -335,7 +337,7 @@ class WalletTests(TestCase):
         self.assertEqual(self.orders.balance(200), 50_000)
         self.assertEqual(self.orders.history(200)[0]["state"], "refunded")
 
-    @patch("bot.fetch_products")
+    @patch("app.bot.handlers.fetch_products")
     def test_checkout_stops_before_payment_when_api_price_changes(self, fetch):
         self.bot.settings = replace(self.bot.settings, test=False)
         self.bot.sync = CatalogSync(SimpleNamespace(load=lambda: (1, [self.product]), save=lambda _: None),
@@ -352,7 +354,7 @@ class WalletTests(TestCase):
         self.assertFalse(self.orders.history(200))
         self.assertFalse(self.api.sent("sendPhoto"))
 
-    @patch("bot.fetch_qr_image", return_value=b"png")
+    @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
     def test_bank_checkout_uses_api_price_and_links_to_product(self, fetch):
         deposit = self.orders.create_topup(200, 50_000)
         self.orders.record_topup(deposit["code"], ("qr-test", 50_000, deposit["created"]))
@@ -385,23 +387,6 @@ class WalletTests(TestCase):
         self.assertCountEqual(statuses, ["created", "balance"])
         self.assertEqual(self.orders.balance(200), 10_000)
 
-    def test_withdrawal_and_purchase_cannot_spend_same_balance(self):
-        deposit = self.orders.create_topup(200, 50_000)
-        self.orders.record_topup(deposit["code"], ("withdrawal-race", 50_000, deposit["created"]))
-        gate = Barrier(2)
-
-        def action(withdraw):
-            with closing(ShopStore(self.path)) as store:
-                orders = BankOrders(store)
-                gate.wait(timeout=4)
-                if withdraw:
-                    return orders.request_withdrawal(200, 91, 40_000, "VietinBank", "00123456789", "Fixture")[0]
-                return orders.create_wallet_order(200, self.product, 40_000, 90)[0]
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            self.assertCountEqual(executor.map(action, [True, False]), ["created", "balance"])
-        self.assertEqual(self.orders.balance(200), 10_000)
-
     def test_existing_ledger_migration_preserves_balance(self):
         deposit = self.orders.create_topup(200, 50_000)
         self.orders.record_topup(deposit["code"], ("old-ledger", 50_000, deposit["created"]))
@@ -418,30 +403,38 @@ class WalletTests(TestCase):
         """)
         updated = BankOrders(self.store)
         self.assertEqual(updated.balance(200), 50_000)
-        self.assertEqual(updated.request_withdrawal(200, 91, 15_000, "VietinBank", "00123456789", "Fixture")[0], "created")
-        self.assertEqual(BankOrders(self.store).balance(200), 35_000)
+        order_status, _ = updated.create_wallet_order(200, self.product, 40_000, 91)
+        self.assertEqual(order_status, "created")
+        self.assertEqual(BankOrders(self.store).balance(200), 10_000)
 
-    def test_telegram_withdrawal_notifies_customer_once(self):
-        deposit = self.orders.create_topup(200, 100_000)
-        self.orders.record_topup(deposit["code"], ("fixture-admin", 100_000, deposit["created"]))
+    def test_removed_commands_and_stale_withdrawal_buttons_cannot_start_a_withdrawal(self):
+        deposit = self.orders.create_topup(200, 50_000)
+        self.orders.record_topup(deposit["code"], ("deposit", 50_000, deposit["created"]))
+        self.message("/vi")
+        rows = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertNotIn("withdraw", [button["callback_data"] for row in rows for button in row])
+        before = len(self.api.sent("sendMessage"))
         self.click("withdraw")
-        prompt, = self.api.sent("sendMessage")
-        message = {"message_id": 93, "chat": {"id": 200, "type": "private"},
-                   "from": {"id": 200, "first_name": "Nguyễn An", "username": "nguyen_an"},
-                   "text": "20.000 | VietinBank | 00123456789 | NGUYEN AN",
-                   "reply_to_message": {"text": prompt["text"], "from": {"is_bot": True, "username": "ExampleBot"}}}
-        self.bot.update({"message": message})
-        self.bot.update({"message": message})
-        row, = self.orders.withdrawals(200)
-        self.assertEqual(self.orders.balance(200), 80_000)
-        self.assertNotIn("00123456789", self.api.sent("sendMessage")[-1]["text"])
-        self.assertTrue(self.orders.resolve_withdrawal(row["code"], "processing"))
-        self.assertTrue(self.orders.resolve_withdrawal(row["code"], "paid", "DEBIT42"))
-        _, second = self.orders.request_withdrawal(200, 94, 10_000, "VietinBank", "00123456789", "NGUYEN AN")
-        self.assertTrue(self.orders.resolve_withdrawal(second["code"], "rejected"))
-        self.assertEqual(self.orders.balance(200), 80_000)
-        self.bot.process_bank_work()
-        self.bot.process_bank_work()
-        self.bot.process_bank_work()
-        for state in ("Đã chuyển tiền", "Đã hoàn vào ví"):
-            self.assertEqual(sum(state in call["text"] for call in self.api.sent("sendMessage")), 1)
+        self.click("wdr:TMSR000000000001")
+        self.assertEqual(len(self.api.sent("sendMessage")), before)
+
+        for command in ("/rut", "/paysupport MÃ_ĐƠN"):
+            self.message(command)
+            reply = self.api.sent("sendMessage")[-1]
+            self.assertEqual(reply["chat_id"], 200)
+            self.assertIn("/nap — Nạp tiền", reply["text"])
+            self.assertNotIn("/rut", reply["text"])
+            self.assertNotIn("/paysupport", reply["text"])
+            self.assertNotIn("reply_markup", reply)
+
+        self.bot.update({"message": {
+            "message_id": 93, "chat": {"id": 200, "type": "private"},
+            "text": "20.000 | VietinBank | 00123456789 | NGUYEN AN",
+            "reply_to_message": {
+                "text": "Trả lời tin này theo mẫu: 50000 | VietinBank | 0123456789 | NGUYEN VAN A\n\n"
+                        "Bot giữ số tiền rút ngay khi nhận yêu cầu. Cửa hàng xử lý chuyển khoản VND.",
+                "from": {"is_bot": True, "username": "ExampleBot"},
+            },
+        }})
+        self.assertEqual(self.orders.balance(200), 50_000)
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM wallet_withdrawals").fetchone())

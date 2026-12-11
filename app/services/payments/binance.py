@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener
 
-from supplier import NoRedirect
+from app.services.supplier import NoRedirect
 
 
 USDT_UNIT = 1_000_000

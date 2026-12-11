@@ -1,0 +1,126 @@
+import argparse
+import logging
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+from app.bot.handlers import (
+    LOG, CatalogSync, ShopBot, Telegram, TelegramError, can_use_button_logos, load_icon_ids,
+)
+from app.bot.navigation import BRANDS
+from app.config import DATA, DOTENV, Settings, read_config
+from app.services.payments.sepay_orders import BankOrders
+from app.services.shop import ShopStore
+from app.services.supplier import CatalogError, SupplierCatalog, fetch_products
+
+
+def config_revision():
+    try:
+        stat = DOTENV.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def configuration_reloader(revision, bot_id):
+    def reload_settings(previous):
+        nonlocal revision
+        current = config_revision()
+        if current is None or current == revision:
+            return previous
+        try:
+            settings = Settings.load()
+        except OSError:
+            LOG.warning("Chưa đọc được tệp cấu hình mới. Bot sẽ thử lại.")
+            return previous
+        except ValueError:
+            revision = current
+            LOG.warning("Cấu hình mới chưa hợp lệ. Bot tiếp tục dùng cấu hình đang chạy.")
+            return previous
+        revision = current
+        try:
+            if settings.test != previous.test or settings.token.partition(":")[0] != str(bot_id):
+                LOG.warning("Cấu hình mới đổi bot hoặc môi trường. Cần khởi động lại để đổi cơ sở dữ liệu.")
+                return previous
+            if settings.token != previous.token and Telegram(settings).call("getMe")["id"] != bot_id:
+                LOG.warning("Token mới không thuộc bot đang chạy.")
+                return previous
+        except TelegramError:
+            LOG.warning("Telegram chưa xác thực được token mới. Bot tiếp tục dùng token đang chạy.")
+            return previous
+        LOG.info("Đã cập nhật cấu hình từ .env.")
+        return replace(settings, supplier_key=previous.supplier_key, sync_seconds=previous.sync_seconds)
+
+    return reload_settings
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    parser = argparse.ArgumentParser(description="Cửa hàng Telegram")
+    parser.add_argument("--sync-products", action="store_true", help="Đồng bộ danh mục và thoát")
+    args = parser.parse_args()
+    try:
+        if args.sync_products:
+            products = fetch_products(read_config().get("CANBOSO_API_KEY", "").strip())
+            DATA.mkdir(exist_ok=True)
+            catalog = SupplierCatalog(DATA / "canboso.sqlite3")
+            try:
+                catalog.save(products)
+            finally:
+                catalog.close()
+            LOG.info("Đã cập nhật %s sản phẩm.", len(products))
+            return 0
+        revision = config_revision()
+        settings = Settings.load()
+        api = Telegram(settings)
+        identity = api.call("getMe")
+        api.call("setMyCommands", commands=[
+            {"command": "start", "description": "Mở cửa hàng"},
+            {"command": "shop", "description": "Danh mục sản phẩm"},
+            {"command": "search", "description": "Tìm sản phẩm theo tên"},
+            {"command": "orders", "description": "Đơn hàng và mã đã mua"},
+            {"command": "vi", "description": "Xem số dư ví"},
+            {"command": "nap", "description": "Nạp tiền"},
+            {"command": "lang", "description": "Ngôn ngữ / Language"},
+        ])
+        DATA.mkdir(exist_ok=True)
+        path = DATA / (f"shop-test-{identity['id']}.sqlite3" if settings.test else f"shop-{identity['id']}.sqlite3")
+        catalog = SupplierCatalog(DATA / "canboso.sqlite3")
+        store = ShopStore(path)
+        try:
+            LOG.info("@%s đã chạy. Ctrl+C để dừng.", identity["username"])
+            if not settings.admin_ids:
+                LOG.info("Gửi /id trong chat với bot rồi điền ADMIN_IDS vào .env và khởi động lại.")
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                sync = CatalogSync(catalog, executor, settings.supplier_key, settings.sync_seconds)
+                brand_icons = load_icon_ids("emoji_ids", keys=BRANDS)
+                menu_icons = load_icon_ids("menu_emoji_ids")
+                if (brand_icons or menu_icons) and not can_use_button_logos(api, identity, settings.admin_ids):
+                    brand_icons, menu_icons = {}, {}
+                ShopBot(api, store, settings, identity["username"], sync,
+                        brand_icons=brand_icons, menu_icons=menu_icons, executor=executor,
+                        bank_orders=BankOrders(store)).run(configuration_reloader(revision, identity["id"]))
+        finally:
+            store.close()
+            catalog.close()
+    except KeyboardInterrupt:
+        LOG.info("Đã dừng bot.")
+    except ValueError as error:
+        LOG.error("%s", error)
+        return 1
+    except CatalogError as error:
+        LOG.error("%s", error)
+        return 1
+    except TelegramError as error:
+        if error.code == 409:
+            LOG.error("Token đang chạy ở phiên khác hoặc có webhook. Dùng token của bot mới, hoặc dừng phiên cũ.")
+        else:
+            LOG.error("Không kết nối được Bot API (%s). Kiểm tra token và kết nối mạng.", error.code)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+    raise SystemExit(main())

@@ -4,8 +4,6 @@ Bot bán hàng trực tiếp trong Telegram. Bot đồng bộ danh mục Canboso
 
 Web quản trị nằm ở repo riêng và dùng chung cơ sở dữ liệu SQLite trên máy chạy bot. [goku-shop-admin](https://github.com/thienpham205/goku-shop-admin)
 
-Khách gửi yêu cầu tại **Ví → Rút tiền** hoặc qua lệnh `/rut`. Bot giữ số tiền yêu cầu từ số dư khả dụng. Trong **Rút ví**, quản trị viên nhận xử lý, chuyển khoản ngân hàng thủ công và ghi mã giao dịch. Khi từ chối một yêu cầu chưa được chuyển tiền, hệ thống trả số tiền đã giữ về ví. Bot báo kết quả cho khách qua Telegram.
-
 Trong menu Telegram, chọn **🌐 Ngôn ngữ** hoặc gửi `/lang` để chuyển giữa **Tiếng Việt** và **English**. Bot lưu lựa chọn cho từng tài khoản và dùng ngôn ngữ đó trong danh mục, ví, thanh toán và thông báo đơn hàng. Tên và mô tả sản phẩm hiển thị theo nội dung từ nhà cung cấp.
 
 ## Chạy trên Windows
@@ -23,7 +21,7 @@ Cần Python 3.10 trở lên. Bot dùng thư viện chuẩn và SQLite.
 3. Điền `BOT_TOKEN` và chỉnh `SHOP_NAME` trong `.env`. Lưu token trong file này và giữ file ở chế độ riêng tư. Chạy bot.
 
    ```powershell
-   py -3 bot.py
+   py -3 -m app.main
    ```
 
 4. Mở chat riêng với bot, nhấn **Start**, rồi gửi `/id`. Điền ID trả về vào `ADMIN_IDS` và khởi động lại bot. Nếu cần nhiều quản trị viên, phân cách các ID bằng dấu phẩy. Gửi `/admin` để xem lệnh quản trị.
@@ -47,28 +45,28 @@ MA-MAU-002
 
 Bot tính số lượng từ các mã riêng biệt đã nhập. `/product` với cùng SKU sẽ cập nhật tên và giá. Bạn có thể điền nhóm mới hoặc bỏ trống để giữ nhóm hiện tại. `/announce mau_hoc` đăng lại tồn kho hiện tại. `/hide mau_hoc` ẩn sản phẩm khỏi danh mục và ngừng phát hành hóa đơn mới.
 
-Khách có thể dùng `/orders` để lấy lại mã và `/paysupport` để liên hệ về giao dịch. Quản trị viên có thể hoàn Stars bằng `/refund MA_DON`. Mã đã cấp vẫn được đánh dấu đã bán sau khi hoàn tiền.
+Khách có thể dùng `/orders` để lấy lại mã. Quản trị viên có thể hoàn Stars bằng `/refund MA_DON`. Mã đã cấp vẫn được đánh dấu đã bán sau khi hoàn tiền.
 
 ## Đồng bộ danh mục Canboso
 
-Điền khóa mới vào `CANBOSO_API_KEY` trong `.env`. Bot lấy danh mục khi khởi động và mỗi 900 giây. Đổi `CANBOSO_SYNC_SECONDS` để chỉnh khoảng thời gian, hoặc đặt `0` để chỉ đồng bộ khi quản trị viên gửi `/sync` hay bấm **Đồng bộ**. **Mua hàng** hiển thị các nhóm Canboso theo thương hiệu khi kho riêng trống. Mỗi nút ghi số gói trong nhóm. Bấm vào một nhóm để xem các gói của nhóm đó. Khách có thể chuyển sang **Theo loại**, lọc hàng còn kho hoặc tìm bằng nút **Tìm sản phẩm** và lệnh `/search Canva`. Nếu shop có sản phẩm riêng, khách chọn **Sản phẩm Canboso** trong danh mục hoặc gửi `/source`.
+Điền khóa mới vào `CANBOSO_API_KEY` trong `.env`. Bot lấy danh mục khi khởi động và mỗi 900 giây. Đổi `CANBOSO_SYNC_SECONDS` để chỉnh khoảng thời gian, hoặc đặt `0` để chỉ đồng bộ khi quản trị viên gửi `/sync` hay bấm **Đồng bộ**. **Mua hàng** hiển thị các nhóm theo thương hiệu khi kho riêng trống. Bấm vào một nhóm để xem các gói của nhóm đó. Khách có thể chuyển sang **Theo loại**, lọc hàng còn kho hoặc tìm bằng nút **Tìm sản phẩm** và lệnh `/search Canva`. Nếu shop có sản phẩm riêng, khách chọn **Danh mục sản phẩm** hoặc gửi `/source`.
 
 Để tải danh mục từ PowerShell mà chưa cần token Telegram, chạy lệnh sau.
 
 ```powershell
-py -3 bot.py --sync-products
+py -3 -m app.main --sync-products
 ```
 
 Canboso cung cấp danh mục, giá, tồn kho và điều kiện mua. Bot giữ bản đồng bộ gần nhất trong `data/canboso.sqlite3` khi API lỗi. Với gói hỗ trợ thanh toán VND, bot dùng giá Canboso, kiểm tra số dư nhập hàng và đặt hàng sau khi xác nhận thanh toán. [Swagger Canboso](https://canboso.com/api/swagger/)
 
-`brand-icons.json` lưu bộ emoji Telegram cho logo trên nút. Bot gắn logo trực tiếp vào nút nếu có quyền dùng emoji tùy chỉnh và dùng biểu tượng nhận diện có sẵn khi cần. Hình nhận diện lấy từ trang của từng thương hiệu cùng các bộ icon công khai. [Telegram Bot API](https://core.telegram.org/bots/api#inlinekeyboardbutton) · [Simple Icons](https://github.com/simple-icons/simple-icons) · [Lobe Icons](https://github.com/lobehub/lobe-icons) · [Devicon](https://github.com/devicons/devicon)
+`app/assets/brand-icons.json` lưu bộ emoji Telegram cho logo trên nút. Bot gắn logo trực tiếp vào nút nếu có quyền dùng emoji tùy chỉnh và dùng biểu tượng nhận diện có sẵn khi cần. Hình nhận diện lấy từ trang của từng thương hiệu cùng các bộ icon công khai. [Telegram Bot API](https://core.telegram.org/bots/api#inlinekeyboardbutton) · [Simple Icons](https://github.com/simple-icons/simple-icons) · [Lobe Icons](https://github.com/lobehub/lobe-icons) · [Devicon](https://github.com/devicons/devicon)
 
 ## Dữ liệu và kiểm thử
 
 Dữ liệu lưu trong `data/shop-<bot_id>.sqlite3`. File chứa mã hàng và dữ liệu giao dịch, nên cần lưu bản sao ở nơi riêng tư. Dừng bot trước khi sao chép SQLite để tạo bản sao. Chỉ chạy một tiến trình polling cho mỗi bot.
 
 ```powershell
-py -3 -m unittest -v
+py -3 -m unittest discover -v
 ```
 
 Bộ kiểm thử dùng SQLite thật cùng phản hồi giả lập của Telegram và Canboso. Để thử thanh toán trên máy chủ thử nghiệm của Telegram, cần bot và tài khoản trên môi trường test của Telegram, sau đó đặt `TELEGRAM_TEST=1`. Cơ sở dữ liệu đơn hàng test được lưu riêng. [Môi trường thử nghiệm của Telegram](https://core.telegram.org/bots/features#dedicated-test-environment)
@@ -88,7 +86,7 @@ Trong `.env`, điền `SEPAY_API_TOKEN` từ SePay và `SEPAY_BANK_ACCOUNT_ID` l
 
 Bot nhận thanh toán trực tiếp bằng QR theo mã đơn. Ba biến `SEPAY_QR_ACCOUNT`, `SEPAY_QR_BANK`, `SEPAY_QR_PREFIX` dùng để tạo QR, còn `SEPAY_API_TOKEN` và `SEPAY_BANK_ACCOUNT_ID` dùng để đọc tiền vào từ đúng tài khoản. Với VietinBank dùng nội dung bắt đầu bằng `SEVQR` khi SePay yêu cầu tiền tố này.
 
-Giá bán của các gói tài khoản, nâng cấp và suất đăng ký lấy từ API Canboso. Khách nhập email nhận lời mời hoặc mã tài khoản nếu gói yêu cầu. Đơn đã gửi sang Canboso và chờ nhà cung cấp hoàn tất có trạng thái **Canboso đang xử lý**. Đơn lệch số tiền, đến muộn hoặc chưa xác định kết quả giao hàng hiển thị **Cần đối soát**.
+Giá bán của các gói tài khoản, nâng cấp và suất đăng ký lấy từ API Canboso. Khách nhập email nhận lời mời hoặc mã tài khoản nếu gói yêu cầu. Đơn chờ nhà cung cấp hoàn tất có trạng thái **Đơn đang được xử lý**. Đơn lệch số tiền, đến muộn hoặc chưa xác định kết quả giao hàng hiển thị **Cần đối soát**.
 
 [Quy định thanh toán hàng số của Telegram](https://core.telegram.org/bots/payments-stars)
 
@@ -105,6 +103,6 @@ Khởi động lại bot sau khi điền cấu hình. Khách nhập lượng USD
 
 ## Ví Telegram
 
-Mở **Ví** bằng nút ở menu hoặc lệnh `/vi`. Chọn **Nạp vào ví** và nhập số tiền VND, hoặc gửi `/nap 50000`. Bot gửi QR VietQR kèm mã nạp riêng. Ví chỉ cộng tiền khi giao dịch đến đúng tài khoản SePay, đúng mã nạp, đúng số tiền và đúng hạn hiển thị. Các khoản lệch hoặc đến muộn xuất hiện trong mục **Nạp ví** của trang quản trị để đối soát.
+Mở **Ví** bằng nút ở menu hoặc lệnh `/vi`. Chọn **Nạp tiền** và nhập số tiền VND, hoặc gửi `/nap 50000`. Bot gửi QR VietQR kèm mã nạp riêng. Ví chỉ cộng tiền khi giao dịch đến đúng tài khoản SePay, đúng mã nạp, đúng số tiền và đúng hạn hiển thị. Các khoản lệch hoặc đến muộn xuất hiện trong mục **Nạp ví** của trang quản trị để đối soát.
 
 Với gói đủ điều kiện mua, nút **Mua ngay** hiện QR SePay. Nút **Mua qua ví** hiện số dư và yêu cầu xác nhận trước khi trừ tiền. Nếu giá Canboso đổi, khách cần mở lại gói để lấy giá mới. Nếu nhà cung cấp xác nhận không nhận đơn, số tiền mua từ ví được hoàn về ví. Tình huống chưa rõ kết quả giao hàng xuất hiện ở trạng thái cần đối soát.

@@ -9,11 +9,17 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
-from bot import source_ref, CATALOG_BUTTON_LIMIT, CATALOG_MARKUP_BUDGET, CatalogSync, Settings, ShopBot, TelegramError, catalog_row_size
-from shop_store import ShopStore
-from supplier import (AWAITING_SUPPLIER_FUNDS, GGPAY_PRODUCT_ID, CatalogError, SupplierCatalog, SupplierProduct,
-                      fetch_products, fulfill_order, parse_products)
-from test_shop import FakeTelegram
+from app.bot.handlers import (
+    CATALOG_BUTTON_LIMIT, CATALOG_MARKUP_BUDGET, CatalogSync, ShopBot, TelegramError, catalog_row_size,
+)
+from app.bot.navigation import BRANDS, product_brand
+from app.config import Settings
+from app.services.shop import ShopStore
+from app.services.supplier import (
+    AWAITING_SUPPLIER_FUNDS, GGPAY_PRODUCT_ID, CatalogError, SupplierCatalog, SupplierProduct,
+    fetch_products, fulfill_order, parse_products, source_ref,
+)
+from tests.test_shop import FakeTelegram
 
 
 def response(product_id="item-1", available=3):
@@ -37,9 +43,9 @@ class CatalogTests(TestCase):
         self.catalog = SupplierCatalog(Path(directory.name) / "catalog.sqlite3")
         self.addCleanup(self.catalog.close)
 
-    @patch("supplier.build_opener")
-    @patch("supplier.fetch_products")
-    @patch("supplier.fetch_balance", side_effect=[10000, 20000])
+    @patch("app.services.supplier.build_opener")
+    @patch("app.services.supplier.fetch_products")
+    @patch("app.services.supplier.fetch_balance", side_effect=[10000, 20000])
     def test_retry_waits_for_funds_then_reuses_its_original_purchase_key(self, balance, fetch, opener):
         fetch.return_value = [SupplierProduct("item", "Trial", "account", "20000", "VND", 5, "")]
         job = {"state": AWAITING_SUPPLIER_FUNDS, "attempts": 1, "cost": 20000, "product_id": "item",
@@ -53,8 +59,8 @@ class CatalogTests(TestCase):
         self.assertEqual(fulfill_order("fixture-key", job).state, "fulfilled")
         self.assertEqual(call.call_args.args[0].get_header("Idempotency-key"), job["order_id"])
 
-    @patch("supplier.build_opener")
-    @patch("supplier.fetch_products")
+    @patch("app.services.supplier.build_opener")
+    @patch("app.services.supplier.fetch_products")
     def test_ggpay_fulfills_every_purchased_unit(self, fetch, opener):
         fetch.return_value = [SupplierProduct(GGPAY_PRODUCT_ID, "GGPay", "account", "200000", "VND", 5, "")]
         payload = {"success": True, "order": {"orderCode": "SAMPLE123", "status": "completed"},
@@ -72,8 +78,8 @@ class CatalogTests(TestCase):
         self.assertEqual(fulfill_order("fixture-key", order).state, "rejected")
         call.assert_not_called()
 
-    @patch("supplier.build_opener")
-    @patch("supplier.fetch_products")
+    @patch("app.services.supplier.build_opener")
+    @patch("app.services.supplier.fetch_products")
     def test_upgrade_purchase_idempotency_and_read_only_completion(self, fetch, opener):
         product = SupplierProduct("locket-id", "Locket Gold", "upgrade_account", "60000", "VND", 2, "")
         fetch.return_value = [product]
@@ -97,7 +103,7 @@ class CatalogTests(TestCase):
         self.assertEqual(parse_qs(urlsplit(request.full_url).query), {"orderCode": ["UPGRADE123"]})
         fetch.assert_called_once()
 
-    @patch("supplier.build_opener")
+    @patch("app.services.supplier.build_opener")
     def test_calls_documented_get_and_parses_price_and_stock(self, opener):
         opener.return_value.open.return_value = BytesIO(b'''{
             "success": true, "products": [{
@@ -115,7 +121,7 @@ class CatalogTests(TestCase):
         self.assertEqual(product.price_label(), "0,96 USD")
         self.assertIsNone(product.available)
 
-    @patch("supplier.build_opener")
+    @patch("app.services.supplier.build_opener")
     def test_api_errors_keep_retry_delay_and_do_not_disclose_url(self, opener):
         opener.return_value.open.side_effect = HTTPError("https://example.com/?key=secret", 429, "secret",
                                                          {"Retry-After": "180"}, BytesIO())
@@ -138,7 +144,7 @@ class CatalogTests(TestCase):
             self.assertEqual(sync.tick(), (100, "API tạm lỗi"))
         self.assertEqual(self.catalog.load()[1][0].product_id, "item-1")
         sync.request(100)
-        self.assertEqual(sync.tick(), (100, "Đã cập nhật 1 sản phẩm từ Canboso."))
+        self.assertEqual(sync.tick(), (100, "Đã cập nhật 1 sản phẩm."))
         self.assertEqual(self.catalog.load()[1][0].available, 0)
         self.assertEqual(self.catalog.load()[1][0].product_id, "item-2")
         with self.assertRaises(CatalogError):
@@ -168,12 +174,13 @@ class CatalogTests(TestCase):
 
                 bot.source_listing(101, "t", "slot")
                 supplier_button = api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]
-                self.assertIn("50k · 📦 3", supplier_button["text"])
+                self.assertIn("| 50k | 📦 3", supplier_button["text"])
                 bot.callback({"id": "source", "from": {"id": 101}, "message": {"chat": {"id": 101}},
                               "data": supplier_button["callback_data"]})
                 card = api.sent("sendMessage")[-1]
                 self.assertIn("Giá nguồn: 50.000 đ", card["text"])
-                self.assertNotIn("Đã bán tại Canboso", card["text"])
+                self.assertNotIn("Đã bán", card["text"])
+                self.assertNotIn("Canboso", card["text"])
                 self.assertNotIn("Mã nguồn", card["text"])
                 self.assertIn("Từ 3 sản phẩm: giảm 12,5%", card["text"])
                 self.assertIn("Cần email người nhận", card["text"])
@@ -204,18 +211,30 @@ class CatalogTests(TestCase):
                 api = FakeTelegram()
                 sync = CatalogSync(self.catalog, Mock(), "mock", 0)
                 bot = ShopBot(api, store, Settings("", frozenset({100}), "Tiệm", None, "", True), "ExampleBot", sync,
-                              brand_icons={"canva": "5368324170671202286"})
+                              brand_icons={"canva": "5368324170671202286"},
+                              menu_icons={"shop": "5451937962629544243", "stock": "5231200819986047254"})
                 bot.home(101)
-                purchase = api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]
+                home = api.sent("sendMessage")[-1]
+                purchase = home["reply_markup"]["inline_keyboard"][0][0]
+                self.assertEqual(purchase["text"], "Mua hàng")
+                self.assertEqual(purchase["icon_custom_emoji_id"], "5451937962629544243")
+                self.assertIn('<tg-emoji emoji-id="5451937962629544243">🛍</tg-emoji>', home["text"])
                 bot.callback({"id": "shop", "from": {"id": 101}, "message": {"chat": {"id": 101}, "message_id": 9},
                               "data": purchase["callback_data"]})
                 opened = api.sent("editMessageText")[-1]
-                self.assertIn("1 sản phẩm", opened["text"])
-                self.assertIn("sl:b:0:0:canva", str(opened["reply_markup"]))
+                self.assertTrue(opened["text"].startswith("1 sản phẩm"))
+                self.assertIn("b:canva", str(opened["reply_markup"]))
                 self.assertIn("sourcetypes", str(opened["reply_markup"]))
                 canva = opened["reply_markup"]["inline_keyboard"][0][0]
-                self.assertEqual(canva["text"], "Canva · 1")
+                self.assertEqual(canva["text"], "Canva")
                 self.assertEqual(canva["icon_custom_emoji_id"], "5368324170671202286")
+                for view, key in (("b", "canva"), ("t", "all"), ("q", "canva")):
+                    bot.source_listing(101, view, key)
+                    listing = api.sent("sendMessage")[-1]
+                    product = listing["reply_markup"]["inline_keyboard"][0][0]
+                    self.assertEqual(product["icon_custom_emoji_id"], "5368324170671202286")
+                    self.assertIn("| 📦 3", product["text"])
+                    self.assertIn('<tg-emoji emoji-id="5231200819986047254">📊</tg-emoji>', listing["text"])
 
                 fallback_api = FakeTelegram()
                 fallback = ShopBot(fallback_api, store, bot.settings, bot.username, sync)
@@ -223,14 +242,76 @@ class CatalogTests(TestCase):
                 self.assertFalse(fallback_api.sent("sendPhoto"))
                 catalog = fallback_api.sent("sendMessage")[-1]
                 canva = catalog["reply_markup"]["inline_keyboard"][0][0]
-                self.assertEqual(canva["text"], "🎨 Canva · 1")
+                self.assertEqual(canva["text"], "🎨 Canva")
                 # Buttons on previously sent photo catalogs still open the group.
-                fallback.callback({"id": "select", "from": {"id": 101}, "data": canva["callback_data"],
-                                   "message": {"chat": {"id": 101}, "message_id": 9, "photo": [{}]}})
-                self.assertIn("Canva", fallback_api.sent("sendMessage")[-1]["text"])
+                fallback.callback({"id": "select", "from": {"id": 101},
+                                   "message": {"chat": {"id": 101}, "message_id": 9, "photo": [{}]},
+                                   "data": "sl:b:0:0:canva"})
+                listing = fallback_api.sent("sendMessage")[-1]
+                self.assertIn("Canva", listing["text"])
+                product = listing["reply_markup"]["inline_keyboard"][0][0]
+                self.assertIn("📦 3", product["text"])
+                self.assertNotIn("icon_custom_emoji_id", product)
                 self.assertFalse(fallback_api.sent("editMessageText"))
             finally:
                 store.close()
+
+    def test_catalog_displays_78_brand_buttons_in_one_message(self):
+        brands = [(key, label) for key, label in BRANDS.items() if product_brand(label) == key][:78]
+        self.catalog.save([SupplierProduct(key, label, "account", "50000", "VND", 3, "") for key, label in brands])
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = ShopStore(Path(directory.name) / "shop.sqlite3")
+        self.addCleanup(store.close)
+        api = FakeTelegram()
+        sync = CatalogSync(self.catalog, Mock(), "mock", 0)
+        icons = dict.fromkeys((key for key, _ in brands), "5368324170671202286")
+        bot = ShopBot(api, store, Settings("", frozenset(), "Tiệm", None, "", True), "ExampleBot",
+                      sync, brand_icons=icons)
+
+        bot.source_catalog(101)
+
+        message, = api.sent("sendMessage")
+        rows = message["reply_markup"]["inline_keyboard"]
+        self.assertEqual(sum(button["callback_data"].startswith("b:") for row in rows for button in row), 78)
+        self.assertGreater(sum(map(catalog_row_size, rows)), CATALOG_MARKUP_BUDGET)
+        self.assertFalse(bot.catalog_deliveries)
+
+    def test_refresh_product_list_shares_sync_and_edits_each_requested_message(self):
+        with patch("app.services.supplier.time", return_value=10):
+            self.catalog.save(parse_products(response()))
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = ShopStore(Path(directory.name) / "shop.sqlite3")
+        self.addCleanup(store.close)
+        api = FakeTelegram()
+        pending = Future()
+        executor = Mock()
+        executor.submit.return_value = pending
+        sync = CatalogSync(self.catalog, executor, "mock", 0)
+        bot = ShopBot(api, store, Settings("", frozenset(), "Tiệm", None, "", True), "ExampleBot", sync)
+        bot.source_listing(101, "b", "canva")
+        refresh, = api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][-1]
+        self.assertIn("Cập nhật sản phẩm", refresh["text"])
+        self.assertEqual(refresh["callback_data"], "rs:b:0:0:canva")
+
+        for chat, message_id in ((101, 9), (102, 10), (101, 9)):
+            bot.callback({"id": "refresh", "from": {"id": chat}, "data": refresh["callback_data"],
+                          "message": {"chat": {"id": chat}, "message_id": message_id}})
+        executor.submit.assert_called_once_with(fetch_products, "mock")
+        self.assertFalse(api.sent("editMessageText"))
+
+        pending.set_result(parse_products(response(available=7)))
+        bot.process_catalog_sync()
+
+        edits = api.sent("editMessageText")
+        self.assertEqual([(edit["chat_id"], edit["message_id"]) for edit in edits], [(101, 9), (102, 10)])
+        for edit in edits:
+            rows = edit["reply_markup"]["inline_keyboard"]
+            self.assertIn("📦 7", rows[0][0]["text"])
+            self.assertEqual(rows[-1], [refresh])
+        self.assertFalse(bot.catalog_refreshes)
+        self.assertEqual(len(api.sent("sendMessage")), 1)
 
     def test_opening_shop_shows_groups_then_reveals_selected_products_without_page_buttons(self):
         payload = response()
@@ -249,26 +330,26 @@ class CatalogTests(TestCase):
                 self.assertEqual(len(api.sent("sendMessage")), 1)
                 self.assertFalse(bot.catalog_deliveries)
                 rows = api.sent("sendMessage")[0]["reply_markup"]["inline_keyboard"]
-                group = next(button for row in rows for button in row if button["callback_data"] == "sl:b:0:0:canva")
-                self.assertEqual(group["text"], "🎨 Canva · 210")
+                group = next(button for row in rows for button in row if button["callback_data"] == "b:canva")
+                self.assertEqual(group["text"], "🎨 Canva")
                 self.assertFalse(any(button["callback_data"].startswith("si:") for row in rows for button in row))
                 bot.callback({"id": "open-canva", "from": {"id": 101}, "message": {"chat": {"id": 101}},
                               "data": group["callback_data"]})
                 self.assertIn("210 sản phẩm", api.sent("sendMessage")[1]["text"])
                 scheduled = bot.catalog_deliveries[101].next_at
-                with patch("bot.monotonic", return_value=scheduled), patch.object(
+                with patch("app.bot.handlers.monotonic", return_value=scheduled), patch.object(
                     api, "call", side_effect=TelegramError(429, "rate limited", retry_after=4)
                 ):
                     self.assertTrue(bot.process_catalog_work())
                 self.assertEqual(bot.catalog_deliveries[101].next_at, scheduled + 4)
                 pending = len(bot.catalog_deliveries[101].messages)
-                with patch("bot.monotonic", return_value=scheduled + 4), patch.object(
+                with patch("app.bot.handlers.monotonic", return_value=scheduled + 4), patch.object(
                     api, "call", side_effect=TelegramError(400, "Bad Request: reply markup is too long")
                 ):
                     self.assertTrue(bot.process_catalog_work())
                 self.assertEqual(len(bot.catalog_deliveries[101].messages), pending + 1)
                 while bot.catalog_deliveries:
-                    with patch("bot.monotonic", return_value=bot.catalog_deliveries[101].next_at):
+                    with patch("app.bot.handlers.monotonic", return_value=bot.catalog_deliveries[101].next_at):
                         bot.process_catalog_work()
 
                 seen = set()

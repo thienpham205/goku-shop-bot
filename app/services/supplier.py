@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from bot_i18n import translator
+from app.bot.i18n import translator
 
 
 PRODUCTS_URL = "https://canboso.com/api/v2/telegram-buyer/products"
@@ -178,7 +178,7 @@ def parse_products(data):
 
 def fetch_products(key):
     if not key:
-        raise CatalogError("Điền CANBOSO_API_KEY trong .env.", credentials_invalid=True)
+        raise CatalogError("Điền khóa API danh mục trong .env.", credentials_invalid=True)
     request = Request(f"{PRODUCTS_URL}?{urlencode({'key': key})}", headers={"Accept": "application/json"})
     opener = build_opener(NoRedirect())
     try:
@@ -187,12 +187,12 @@ def fetch_products(key):
     except HTTPError as error:
         with error:
             if error.code in {400, 401, 403}:
-                raise CatalogError(f"Canboso từ chối khóa API (HTTP {error.code}).", credentials_invalid=True) from None
+                raise CatalogError(f"API danh mục từ chối khóa (HTTP {error.code}).", credentials_invalid=True) from None
             retry_after = error.headers.get("Retry-After", "")
             delay = int(retry_after) if retry_after.isascii() and retry_after.isdigit() else 0
-            raise CatalogError(f"Canboso trả về HTTP {error.code}.", retry_after=delay) from None
+            raise CatalogError(f"API danh mục trả về HTTP {error.code}.", retry_after=delay) from None
     except (URLError, OSError, ValueError):
-        raise CatalogError("Không đọc được phản hồi API danh mục Canboso.") from None
+        raise CatalogError("Không đọc được phản hồi API danh mục.") from None
     return parse_products(data)
 
 
@@ -205,15 +205,15 @@ def fetch_balance(key):
     except HTTPError as error:
         with error:
             retry = error.headers.get("Retry-After", "")
-            raise CatalogError("Không đọc được số dư Canboso.",
+            raise CatalogError("Không đọc được số dư nhập hàng.",
                                retry_after=int(retry) if re.fullmatch(r"[0-9]{1,8}", retry) else 0) from None
     except (URLError, OSError, ValueError):
-        raise CatalogError("Không đọc được số dư Canboso.") from None
+        raise CatalogError("Không đọc được số dư nhập hàng.") from None
     if isinstance(data, dict) and data.get("success") is True and data.get("currency") == "VND":
         balance = count_value(data.get("balance"))
         if balance is not None:
             return balance
-    raise CatalogError("Số dư Canboso chưa xác định bằng VND.")
+    raise CatalogError("Số dư nhập hàng chưa xác định bằng VND.")
 
 
 class SupplierCatalog:
@@ -305,7 +305,7 @@ class Fulfillment:
 
 def fulfill_order(key, order, test=False):
     if test:
-        return Fulfillment("fulfilled", "Đơn thử nghiệm Canboso.")
+        return Fulfillment("fulfilled", "Đơn thử nghiệm.")
     if not key:
         return Fulfillment("review")
     if order["state"] == "supplier_pending":

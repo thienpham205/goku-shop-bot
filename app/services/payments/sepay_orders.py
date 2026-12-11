@@ -8,14 +8,13 @@ from time import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from binance_topups import BINANCE_CHANNELS, USDT_UNIT
-from sepay import TOPUP_CODE, SepayError
-from supplier import AWAITING_SUPPLIER_FUNDS, purchase_parameters, sale_cost, source_ref
+from app.services.payments.binance import BINANCE_CHANNELS, USDT_UNIT
+from app.services.payments.sepay import TOPUP_CODE, SepayError
+from app.services.supplier import AWAITING_SUPPLIER_FUNDS, purchase_parameters, sale_cost, source_ref
 
 QUOTE_SECONDS = 30 * 60
 RECONCILE_SECONDS = 3 * 86400
 MAX_TOPUP = 100_000_000
-MAX_WITHDRAWAL = MAX_TOPUP
 WITHDRAWAL_CODE = re.compile(r"TMSR[0-9A-F]{12}")
 PAYOUT_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _./-]{0,79}")
 WITHDRAWAL_STATES = {"pending": "Chờ xử lý", "processing": "Đang xử lý",
@@ -26,7 +25,7 @@ VN_TIME = timezone(timedelta(hours=7))
 STATES = {
     "pending": "Chờ chuyển khoản", "paid": "Đã nhận tiền · chờ giao",
     "sending": "Đang giao hàng", "fulfilled": "Đã giao",
-    "supplier_pending": "Canboso đang xử lý",
+    "supplier_pending": "Đơn đang được xử lý",
     AWAITING_SUPPLIER_FUNDS: "Đã nhận tiền · chờ cửa hàng giao",
     "review": "Cần đối soát", "expired": "Đã hết hạn", "refunded": "Đã hoàn ví",
 }
@@ -259,35 +258,6 @@ class BankOrders:
     def withdrawal(self, code, buyer):
         return self.db.execute("SELECT * FROM wallet_withdrawals WHERE code=? AND buyer=?", (code, buyer)).fetchone()
 
-    def withdrawals(self, buyer):
-        return self.db.execute("""
-            SELECT * FROM wallet_withdrawals WHERE buyer=? ORDER BY created DESC, rowid DESC LIMIT 5
-        """, (buyer,)).fetchall()
-
-    def request_withdrawal(self, buyer, message_id, amount, bank, account, holder):
-        if (type(amount) is not int or not 1 <= amount <= MAX_WITHDRAWAL
-                or not 2 <= len(bank) <= 60 or not re.fullmatch(r"[0-9]{5,24}", account)
-                or not 2 <= len(holder) <= 80):
-            raise ValueError("Thông tin rút tiền không hợp lệ.")
-        now = int(time())
-        with self.transaction():
-            existing = self.db.execute("""
-                SELECT * FROM wallet_withdrawals WHERE buyer=? AND request_message=?
-            """, (buyer, message_id)).fetchone()
-            if existing:
-                return "existing", existing
-            if self.balance(buyer) < amount:
-                return "balance", None
-            code = "TMSR" + token_hex(6).upper()
-            self.db.execute("""
-                INSERT INTO wallet_withdrawals(code,buyer,request_message,amount,bank,account,holder,state,created,updated)
-                VALUES (?,?,?,?,?,?,?,'pending',?,?)
-            """, (code, buyer, message_id, amount, bank, account, holder, now, now))
-            self.db.execute("""
-                INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'withdrawal',?,?,?)
-            """, (buyer, code, -amount, now))
-            return "created", self.withdrawal(code, buyer)
-
     def resolve_withdrawal(self, code, state, reference="", *, not_sent=False):
         if state not in {"processing", "paid", "rejected"}:
             raise ValueError("Thao tác không hợp lệ.")
@@ -313,17 +283,6 @@ class BankOrders:
                     INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'withdrawal_return',?,?,?)
                 """, (row["buyer"], code, row["amount"], now))
             return True
-
-    def withdrawal_notice(self):
-        return self.db.execute("""
-            SELECT * FROM wallet_withdrawals WHERE state IN ('paid','rejected') AND notified=0 AND notice_after<=?
-            ORDER BY updated LIMIT 1
-        """, (int(time()),)).fetchone()
-
-    def withdrawal_notified(self, code, sent):
-        with self.db:
-            self.db.execute("UPDATE wallet_withdrawals SET notified=?, notice_after=? WHERE code=?",
-                            (sent, 0 if sent else int(time()) + 60, code))
 
     def topups(self, buyer=None):
         if buyer is None:

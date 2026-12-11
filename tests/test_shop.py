@@ -1,10 +1,12 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from bot import Settings, ShopBot, TelegramError
-from shop_store import RESERVATION_SECONDS, ShopStore
+from app.bot.handlers import ShopBot, TelegramError
+from app.config import Settings
+from app.services.shop import RESERVATION_SECONDS, ShopStore
 
 
 class FakeTelegram:
@@ -98,6 +100,15 @@ class ShopFlowTests(unittest.TestCase):
         self.message(200, text=f"/orders {order}")
         self.assertIn("DEMO&lt;&amp;&gt;", self.telegram.sent("sendMessage")[-1]["text"])
 
+    def test_support_button_opens_configured_telegram_chat(self):
+        self.bot.home(200)
+        buttons = self.telegram.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertFalse(any("url" in button for row in buttons for button in row))
+        self.bot.settings = replace(self.bot.settings, support_username="HelpExample")
+        self.bot.home(200)
+        buttons = self.telegram.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertIn("https://t.me/HelpExample", [button.get("url") for row in buttons for button in row])
+
     def test_last_code_reserved_once_and_late_payment_refunded(self):
         self.stock()
         first_order = self.buy(200)
@@ -108,7 +119,7 @@ class ShopFlowTests(unittest.TestCase):
 
         created = self.store.order(first_order)["created"]
         later = created + RESERVATION_SECONDS + 2
-        with patch("shop_store.time", return_value=later):
+        with patch("app.services.shop.time", return_value=later):
             self.assertEqual(self.store.product("mau")["stock"], 1)
             self.assertTrue(self.checkout(201, second_order))
             self.pay(201, second_order, "charge-on-time")
@@ -138,7 +149,7 @@ class ShopFlowTests(unittest.TestCase):
         restarted_api = FakeTelegram()
         restarted = ShopBot(restarted_api, reopened_store, self.bot.settings, self.bot.username)
         delay = self.store.order(order)["created"] + 90
-        with patch("shop_store.time", return_value=delay):
+        with patch("app.services.shop.time", return_value=delay):
             self.assertTrue(restarted.process_payment_work())
             self.assertFalse(restarted.process_payment_work())
         self.assertIn("DEMO&lt;&amp;&gt;", restarted_api.sent("sendMessage")[-1]["text"])
