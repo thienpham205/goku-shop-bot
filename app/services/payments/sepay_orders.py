@@ -12,8 +12,12 @@ from app.services.payments.binance import BINANCE_CHANNELS, USDT_UNIT
 from app.services.payments.sepay import TOPUP_CODE, SepayError
 from app.services.supplier import AWAITING_SUPPLIER_FUNDS, purchase_parameters, sale_cost, source_ref
 
-QUOTE_SECONDS = 30 * 60
+# A QR or crypto quote is cancelled after this; later transfers are still matched for review.
+QUOTE_SECONDS = 5 * 60
 RECONCILE_SECONDS = 3 * 86400
+LATE_CHECK_SECONDS = 300
+# Paid orders keep retrying the supplier this long before an operator must look at them.
+FULFILL_GIVE_UP_SECONDS = 2 * 3600
 MAX_TOPUP = 100_000_000
 WITHDRAWAL_CODE = re.compile(r"TMSR[0-9A-F]{12}")
 PAYOUT_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _./-]{0,79}")
@@ -398,34 +402,37 @@ class BankOrders:
         now = int(time())
         with self.transaction():
             self.db.execute("""
-                UPDATE bank_orders SET state='expired'
+                UPDATE bank_orders SET state='expired', checked_after=?
                 WHERE state='pending' AND created<=?
-            """, (now - RECONCILE_SECONDS,))
+            """, (now + LATE_CHECK_SECONDS, now - QUOTE_SECONDS))
             self.db.execute("""
                 UPDATE bank_orders SET state='review',notified=0
                 WHERE state IN ('paid','sending') AND confirmed_at<=? AND checked_after<=?
-            """, (now - 600, now))
+            """, (now - FULFILL_GIVE_UP_SECONDS, now))
             self.db.execute("""
-                UPDATE wallet_topups SET state='expired' WHERE state='pending' AND created<=?
-            """, (now - RECONCILE_SECONDS,))
+                UPDATE wallet_topups SET state='expired', checked_after=? WHERE state='pending' AND created<=?
+            """, (now + LATE_CHECK_SECONDS, now - QUOTE_SECONDS))
+            # Expired quotes are only watched for late transfers, after every live job.
             due = self.db.execute("""
-                SELECT code, state, checked_after, created, 'order' AS kind FROM bank_orders
-                WHERE state IN ('pending','paid','sending','supplier_pending','awaiting_supplier_funds') AND checked_after<=?
+                SELECT code, state, checked_after, created, 'order' AS kind, state='expired' AS late FROM bank_orders
+                WHERE (state IN ('pending','paid','sending','supplier_pending','awaiting_supplier_funds')
+                       OR (state='expired' AND created>?)) AND checked_after<=?
                 UNION ALL
-                SELECT code, state, checked_after, created, 'topup' AS kind FROM wallet_topups
-                WHERE state='pending' AND checked_after<=?
-                ORDER BY state, checked_after, created LIMIT 1
-            """, (now, now)).fetchone()
+                SELECT code, state, checked_after, created, 'topup' AS kind, state='expired' AS late FROM wallet_topups
+                WHERE (state='pending' OR (state='expired' AND created>?)) AND checked_after<=?
+                ORDER BY late, state, checked_after, created LIMIT 1
+            """, (now - RECONCILE_SECONDS, now, now - RECONCILE_SECONDS, now)).fetchone()
             if not due:
                 return None
             if due["kind"] == "topup":
                 row = self.db.execute("SELECT * FROM wallet_topups WHERE code=?", (due["code"],)).fetchone()
-                interval = 20 if now < row["created"] + QUOTE_SECONDS else 300
+                interval = 20 if row["state"] == "pending" else LATE_CHECK_SECONDS
                 self.db.execute("UPDATE wallet_topups SET checked_after=? WHERE code=?", (now + interval, row["code"]))
                 return dict(row) | {"kind":"topup"}
             row = self.db.execute("SELECT *, code AS order_id FROM bank_orders WHERE code=?", (due["code"],)).fetchone()
-            if row["state"] == "pending":
-                self.db.execute("UPDATE bank_orders SET checked_after=? WHERE code=?", (now + 20, row["code"]))
+            if row["state"] in {"pending", "expired"}:
+                interval = 20 if row["state"] == "pending" else LATE_CHECK_SECONDS
+                self.db.execute("UPDATE bank_orders SET checked_after=? WHERE code=?", (now + interval, row["code"]))
                 return dict(row)
             if row["state"] in {"supplier_pending", AWAITING_SUPPLIER_FUNDS}:
                 delay = 120 if row["state"] == AWAITING_SUPPLIER_FUNDS else 300
@@ -458,15 +465,21 @@ class BankOrders:
         if transfer is None:
             return
         transaction_id, amount, paid_at = transfer
+        now = int(time())
         with self.transaction():
             if self.transfer_used(transaction_id):
                 return
-            self.db.execute("""
+            # A wrong amount or a transfer after the quote cannot buy the item, so the money goes to the wallet.
+            row = self.db.execute("""
                 UPDATE bank_orders SET state=CASE WHEN amount=? AND ?>=created-60
-                    AND ?<created+? THEN 'paid' ELSE 'review' END,
+                    AND ?<created+? THEN 'paid' ELSE 'refunded' END,
                     transaction_id=?, paid_at=?, confirmed_at=?, received_amount=?, checked_after=0
-                WHERE code=? AND state='pending'
-            """, (amount, paid_at, paid_at, QUOTE_SECONDS, transaction_id, paid_at, int(time()), amount, code))
+                WHERE code=? AND state IN ('pending','expired') RETURNING buyer, state
+            """, (amount, paid_at, paid_at, QUOTE_SECONDS, transaction_id, paid_at, now, amount, code)).fetchone()
+            if row and row["state"] == "refunded":
+                self.db.execute("""
+                    INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'refund',?,?,?)
+                """, (row["buyer"], code, amount, now))
 
     def record_topup(self, code, transfer, *, channel="sepay"):
         if transfer is None:
@@ -475,28 +488,31 @@ class BankOrders:
         with self.transaction():
             if self.transfer_used(transaction_id):
                 return
+            # Money that reached the shop for a top-up always lands in the wallet: a bank transfer by the
+            # amount received, a crypto transfer (matched by its exact amount) by its quoted VND value.
             row = self.db.execute("""
-                UPDATE wallet_topups SET state=CASE WHEN (CASE WHEN channel='sepay' THEN amount ELSE crypto_units END)=?
-                    AND ?>=created-CASE WHEN channel='sepay' THEN 60 ELSE 0 END
-                    AND ?<created+? THEN 'credited' ELSE 'review' END,
-                    transaction_id=?, received_amount=?, checked_after=0
-                WHERE code=? AND state='pending' AND channel=? RETURNING buyer, state, amount
-            """, (amount,paid_at,paid_at,QUOTE_SECONDS,transaction_id,amount,code,channel)).fetchone()
-            if row and row["state"] == "credited":
+                UPDATE wallet_topups SET state='credited', transaction_id=?, received_amount=?, checked_after=0
+                WHERE code=? AND state IN ('pending','expired') AND channel=? RETURNING buyer, amount, channel
+            """, (transaction_id,amount,code,channel)).fetchone()
+            if row:
+                credit = amount if row["channel"] == "sepay" else row["amount"]
                 self.db.execute("""
                     INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'topup',?,?,?)
-                """, (row["buyer"],code,row["amount"],int(time())))
+                """, (row["buyer"],code,credit,int(time())))
 
     def finish(self, job, result):
         state = {"rejected": "review", "queued": "paid"}.get(result.state, result.state)
         current = job["state"] if job["state"] in {"supplier_pending", AWAITING_SUPPLIER_FUNDS} else "sending"
         with self.transaction():
-            debit = None
+            refund = None
             if result.state == "rejected":
-                debit = self.db.execute("""
-                    SELECT buyer, delta FROM wallet_ledger WHERE kind='purchase' AND reference=?
+                # Refund what the buyer actually paid, from the wallet or by bank transfer.
+                paid = self.db.execute("""
+                    SELECT o.buyer, coalesce(-l.delta, o.received_amount) AS amount FROM bank_orders AS o
+                    LEFT JOIN wallet_ledger AS l ON l.kind='purchase' AND l.reference=o.code WHERE o.code=?
                 """, (job["code"],)).fetchone()
-                if debit:
+                if paid and paid["amount"]:
+                    refund = paid
                     state = "refunded"
             changed = self.db.execute("""
                 UPDATE bank_orders SET state=?, delivery=?, provider_code=?, checked_after=?,
@@ -504,10 +520,10 @@ class BankOrders:
                 WHERE code=? AND state=? AND attempts=?
             """, (state, result.content, result.provider_code, int(time()) + result.delay,
                   state, job["code"], current, job["attempts"])).rowcount
-            if changed and debit:
+            if changed and refund:
                 self.db.execute("""
                     INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'refund',?,?,?)
-                """, (debit["buyer"],job["code"],-debit["delta"],int(time())))
+                """, (refund["buyer"],job["code"],refund["amount"],int(time())))
 
     def topup_notice(self):
         return self.db.execute("""

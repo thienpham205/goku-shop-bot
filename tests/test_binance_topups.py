@@ -91,7 +91,7 @@ class BinanceTopupTests(TestCase):
         self.assertEqual(self.orders.topup(row["code"], 101)["state"], "credited")
         self.assertIn("Đã cộng ví", self.api.sent("sendMessage")[-1]["text"])
 
-    def test_bep20_requires_exact_confirmed_deposit_and_late_transfer_goes_to_review(self):
+    def test_bep20_requires_exact_confirmed_deposit_and_late_transfer_still_credits_quote(self):
         address = "0x1234567890123456789012345678901234567890"
         row = self.orders.create_crypto_topup(101, 2_000_000, "binance_bep20", address, self.binance.rate)
         different_buyer = self.orders.create_crypto_topup(102, 2_000_000, "binance_bep20", address, self.binance.rate)
@@ -108,5 +108,5 @@ class BinanceTopupTests(TestCase):
         self.orders.record_topup(row["code"], transfer, channel="sepay")
         self.assertEqual(self.orders.topup(row["code"], 101)["state"], "pending")
         self.orders.record_topup(row["code"], transfer, channel="binance_bep20")
-        self.assertEqual(self.orders.topup(row["code"], 101)["state"], "review")
-        self.assertEqual(self.orders.balance(101), 0)
+        self.assertEqual(self.orders.topup(row["code"], 101)["state"], "credited")
+        self.assertEqual(self.orders.balance(101), row["amount"])

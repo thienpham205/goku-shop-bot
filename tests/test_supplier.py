@@ -104,6 +104,13 @@ class CatalogTests(TestCase):
         fetch.assert_called_once()
 
     @patch("app.services.supplier.build_opener")
+    def test_supplier_cancellation_cancels_the_shop_order(self, opener):
+        opener.return_value.open.return_value = BytesIO(
+            b'{"success":true,"orders":[{"orderCode":"UPGRADE123","status":"cancelled"}]}')
+        job = {"state": "supplier_pending", "provider_code": "UPGRADE123"}
+        self.assertEqual(fulfill_order("fixture", job).state, "rejected")
+
+    @patch("app.services.supplier.build_opener")
     def test_calls_documented_get_and_parses_price_and_stock(self, opener):
         opener.return_value.open.return_value = BytesIO(b'''{
             "success": true, "products": [{

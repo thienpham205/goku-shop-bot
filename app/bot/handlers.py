@@ -41,15 +41,18 @@ CATALOG_MARKUP_BUDGET = 6000
 CATALOG_SEND_INTERVAL = 1.05
 CATALOG_FRESH_SECONDS = 60
 ADMIN_HELP = (
+    "/sync — Đồng bộ danh mục\n"
+    "/sepay — Đối soát tiền vào SePay\n"
+    "/sepay qr — Xem QR tài khoản nhận tiền đã liên kết"
+)
+STARS_ADMIN_HELP = (
     "/product SKU | Giá Stars | Tên sản phẩm | Nhóm — Tạo hoặc cập nhật, nhóm có thể bỏ trống\n"
     "/restock SKU — Nhập kho, mỗi mã ở một dòng bên dưới lệnh\n"
     "/announce SKU — Đăng sản phẩm lên kênh\n"
     "/hide SKU — Ẩn sản phẩm\n"
     "/refund MA_DON — Yêu cầu hoàn Stars cho một đơn\n"
-    "/sync — Đồng bộ danh mục\n"
-    "/sepay — Đối soát tiền vào SePay\n"
-    "/sepay qr — Xem QR VietinBank đã liên kết"
 )
+STARS_COMMANDS = {"/product", "/restock", "/announce", "/hide", "/refund"}
 
 
 class TelegramError(Exception):
@@ -1023,8 +1026,9 @@ class ShopBot:
                 return
             else:
                 rows.insert(0, [button(t("show_qr"), f"wr:{code}")])
+        received = row["received_amount"] if row["state"] == "credited" and row["channel"] == "sepay" else None
         payment = (f"{usdt_label(row['crypto_units'])} → {vnd(row['amount'])}"
-                   if row["channel"] in BINANCE_CHANNELS else vnd(row["amount"]))
+                   if row["channel"] in BINANCE_CHANNELS else vnd(received or row["amount"]))
         text = f"{code} · {payment}\n{status}"
         if row["state"] == "credited":
             text += f"\n{t('wallet_balance')} {vnd(self.bank_orders.balance(chat))}."
@@ -1177,7 +1181,11 @@ class ShopBot:
             self.send(chat, translator(self.store.language(chat))("admin_only"))
             return
         if command == "/admin":
-            self.send(chat, ADMIN_HELP)
+            self.send(chat, ADMIN_HELP if self.bank_orders else STARS_ADMIN_HELP + ADMIN_HELP)
+            return
+        if command in STARS_COMMANDS and self.bank_orders:
+            # Stars products cannot be bought while the shop sells by bank transfer and wallet.
+            self.send(chat, "Lệnh này chỉ dùng khi bán bằng Telegram Stars. Cửa hàng đang bán qua chuyển khoản và ví.")
             return
         if command == "/sepay":
             if args.casefold() == "qr":
@@ -1463,7 +1471,8 @@ class ShopBot:
         if text and not text.startswith("/") and bot_reply and replied.get("text") in MESSAGES["search_prompt"]:
             self.source_search(chat, text)
             return
-        if text and not text.startswith("/") and (self.topup_prompts.get(chat, 0) > monotonic() or (
+        amount_like = re.fullmatch(r"[0-9][0-9., ]{0,14}", text)
+        if text and not text.startswith("/") and ((amount_like and self.topup_prompts.get(chat, 0) > monotonic()) or (
                 bot_reply and replied.get("text") in MESSAGES["topup_prompt"])):
             self.create_topup(chat, text)
             return
@@ -1524,7 +1533,7 @@ class ShopBot:
             result = future.result()
             if job.get("kind") == "topup":
                 self.bank_orders.record_topup(job["code"], result, channel=job["channel"])
-            elif job["state"] == "pending":
+            elif job["state"] in {"pending", "expired"}:
                 self.bank_orders.record_transfer(job["code"], result)
             else:
                 self.bank_orders.finish(job, result)
@@ -1550,7 +1559,7 @@ class ShopBot:
                 if not self.settings.binance or not self.settings.binance.can_read:
                     return False
                 work = self.executor.submit(binance_transfer_for, self.settings.binance, job)
-            elif job["state"] == "pending":
+            elif job["state"] in {"pending", "expired"}:
                 if not self.settings.sepay or not self.settings.sepay.ready:
                     return False
                 work = self.executor.submit(transfer_for, self.settings.sepay, job)

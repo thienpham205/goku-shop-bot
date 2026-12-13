@@ -13,7 +13,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from app.bot.handlers import CatalogSync, ShopBot
 from app.config import Settings
-from app.services.payments.sepay_orders import BankOrders, QUOTE_SECONDS, VN_TIME, SupplierFundsUnavailable
+from app.services.payments.sepay_orders import (
+    FULFILL_GIVE_UP_SECONDS, QUOTE_SECONDS, VN_TIME, BankOrders, SupplierFundsUnavailable,
+)
 from app.services.shop import ShopStore
 from app.services.supplier import AWAITING_SUPPLIER_FUNDS, GGPAY_PRODUCT_ID, Fulfillment, SupplierProduct, source_ref
 from tests.test_shop import FakeTelegram
@@ -72,7 +74,7 @@ class WalletTests(TestCase):
         self.assertFalse(self.orders.history(200))
         qr.assert_not_called()
 
-    def test_supplier_funds_are_reserved_by_an_open_qr_and_a_paid_review(self):
+    def test_open_qr_reserves_supplier_funds_and_rejected_bank_order_refunds_wallet(self):
         order = self.orders.create(200, self.product, supplier_balance=50_000)
         self.assertIsNotNone(order)
         with self.assertRaises(SupplierFundsUnavailable):
@@ -80,17 +82,23 @@ class WalletTests(TestCase):
         self.orders.record_transfer(order["code"], ("paid-order", 40_000, order["created"]))
         job = self.orders.next_job()
         self.orders.finish(job, Fulfillment("rejected"))
+        self.orders.finish(job, Fulfillment("rejected"))  # a repeated result must not refund twice
         self.bot.bank_order_status(200, order["code"])
-        self.assertIn("Đã nhận 40.000 ₫", self.api.sent("sendMessage")[-1]["text"])
-        with self.assertRaises(SupplierFundsUnavailable):
-            self.orders.create(201, self.product, supplier_balance=50_000)
+        self.assertIn("Đã hoàn ví", self.api.sent("sendMessage")[-1]["text"])
+        self.assertEqual(self.orders.balance(200), 40_000)
+        self.assertIsNotNone(self.orders.create(201, self.product, supplier_balance=50_000))
 
     def test_requeue_only_reconciled_bank_payment(self):
         order = self.orders.create(200, self.product)
         transfer = ("verified-transfer", 40_000, order["created"])
         self.orders.record_transfer(order["code"], transfer)
         original_job = self.orders.next_job()
-        self.orders.finish(original_job, Fulfillment("rejected"))
+        # The supplier stayed unreachable past the retry window, so an operator has to look at it.
+        self.store.db.execute("UPDATE bank_orders SET confirmed_at=confirmed_at-?, checked_after=0",
+                              (FULFILL_GIVE_UP_SECONDS + 1,))
+        self.store.db.commit()
+        self.assertIsNone(self.orders.next_job())
+        self.assertEqual(self.orders.get(order["code"], 200)["state"], "review")
         self.assertFalse(self.orders.queue_verified_bank_order(order["code"], ("other-transfer", *transfer[1:])))
         self.assertTrue(self.orders.queue_verified_bank_order(order["code"], transfer))
         job = self.orders.next_job()
@@ -296,7 +304,16 @@ class WalletTests(TestCase):
         self.assertIn("Không tìm thấy", self.api.sent("sendMessage")[-1]["text"])
         self.assertEqual(self.orders.balance(201), 0)
 
-    def test_late_wrong_amount_and_transaction_replay_do_not_credit(self):
+    @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
+    def test_open_topup_prompt_only_captures_amounts(self, _):
+        self.click("topup")
+        self.message("netflix")
+        self.assertNotIn("Nhập số nguyên", self.api.sent("sendMessage")[-1]["text"])
+        self.assertFalse(self.orders.topups(200))
+        self.message("50000")
+        self.assertEqual(self.orders.topups(200)[0]["amount"], 50_000)
+
+    def test_wrong_or_late_topups_credit_what_arrived_and_replays_do_not(self):
         wrong = self.orders.create_topup(200, 50_000)
         late = self.orders.create_topup(200, 60_000)
         valid = self.orders.create_topup(201, 70_000)
@@ -305,11 +322,60 @@ class WalletTests(TestCase):
         self.orders.record_topup(valid["code"], ("already-used", 70_000, valid["created"]))
         self.orders.record_topup(wrong["code"], ("wrong", 49_000, wrong["created"]))
         self.orders.record_topup(late["code"], ("late", 60_000, late["created"] + QUOTE_SECONDS))
-        self.assertEqual(self.orders.topup(wrong["code"], 200)["state"], "review")
-        self.assertEqual(self.orders.topup(late["code"], 200)["state"], "review")
+        self.orders.record_topup(wrong["code"], ("wrong", 49_000, wrong["created"]))
+        self.assertEqual(self.orders.topup(wrong["code"], 200)["state"], "credited")
+        self.assertEqual(self.orders.topup(late["code"], 200)["state"], "credited")
         self.assertEqual(self.orders.topup(valid["code"], 201)["state"], "pending")
-        self.assertEqual(self.orders.balance(200), 0)
+        self.assertEqual(self.orders.balance(200), 49_000 + 60_000)
         self.assertEqual(self.orders.balance(201), 0)
+        underpaid = self.orders.create(202, self.product)
+        self.orders.record_transfer(underpaid["code"], ("underpaid", 30_000, underpaid["created"]))
+        self.assertEqual(self.orders.get(underpaid["code"], 202)["state"], "refunded")
+        self.assertEqual(self.orders.balance(202), 30_000)
+
+    def test_supplier_cancellation_refunds_a_wallet_order_in_progress(self):
+        deposit = self.orders.create_topup(200, 40_000)
+        self.orders.record_topup(deposit["code"], ("deposit", 40_000, deposit["created"]))
+        status, order = self.orders.create_wallet_order(200, self.product, 40_000, 77)
+        self.assertEqual((status, self.orders.balance(200)), ("created", 0))
+        job = self.orders.next_job()
+        self.orders.finish(job, Fulfillment("supplier_pending", provider_code="C1", delay=0))
+        job = self.orders.next_job()
+        self.assertEqual(job["state"], "supplier_pending")
+        self.orders.finish(job, Fulfillment("rejected", provider_code="C1"))
+        self.assertEqual(self.orders.get(order["code"], 200)["state"], "refunded")
+        self.assertEqual(self.orders.balance(200), 40_000)
+
+    def test_unpaid_quotes_expire_after_five_minutes_and_late_transfers_go_to_wallet(self):
+        self.assertEqual(QUOTE_SECONDS, 300)
+        on_time = self.orders.create_topup(200, 50_000)
+        late = self.orders.create_topup(201, 60_000)
+        order = self.orders.create(202, self.product)
+        stale = int(datetime.now().timestamp()) - QUOTE_SECONDS - 1
+        self.store.db.execute("UPDATE wallet_topups SET created=?", (stale,))
+        self.store.db.execute("UPDATE bank_orders SET created=?", (stale,))
+        self.store.db.commit()
+        live = self.orders.create_topup(203, 70_000)
+        job = self.orders.next_job()
+        # A live quote is checked before expired ones that only wait for late money.
+        self.assertEqual(job["code"], live["code"])
+        for code in (on_time["code"], late["code"]):
+            self.assertEqual(self.store.db.execute("SELECT state FROM wallet_topups WHERE code=?", (code,)).fetchone()[0],
+                             "expired")
+        self.assertEqual(self.orders.get(order["code"], 202)["state"], "expired")
+        self.assertIsNone(self.orders.next_job())  # expired quotes are rechecked slowly, not every loop
+
+        self.orders.record_topup(on_time["code"], ("in-window", 50_000, stale + 10))
+        self.orders.record_topup(late["code"], ("after-window", 60_000, stale + QUOTE_SECONDS + 5))
+        self.orders.record_transfer(order["code"], ("late-order", 40_000, stale + QUOTE_SECONDS + 5))
+        self.assertEqual(self.orders.topup(on_time["code"], 200)["state"], "credited")
+        self.assertEqual(self.orders.balance(200), 50_000)
+        self.assertEqual(self.orders.topup(late["code"], 201)["state"], "credited")
+        self.assertEqual(self.orders.balance(201), 60_000)
+        # Too late to buy the item: the order is cancelled and the payment kept in the wallet.
+        self.assertEqual(self.orders.get(order["code"], 202)["state"], "refunded")
+        self.assertEqual(self.orders.balance(202), 40_000)
+        self.assertEqual(self.orders.notice()["code"], order["code"])
 
     def test_wallet_button_debits_api_price_once_and_refunds_confirmed_rejection(self):
         self.orders.save_offer(self.product.product_id, 90_000, None)

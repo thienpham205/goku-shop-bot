@@ -16,6 +16,8 @@ PRODUCTS_URL = "https://canboso.com/api/v2/telegram-buyer/products"
 GROUPS = {"account": "Tài khoản", "slot": "Suất đăng ký", "upgrade_account": "Nâng cấp", "other": "Khác"}
 GGPAY_PRODUCT_ID = "6b152c43cae46527e0d696c8"
 AWAITING_SUPPLIER_FUNDS = "awaiting_supplier_funds"
+# Supplier outcomes after which the shop cancels the order and refunds the buyer.
+SUPPLIER_CANCELLED = {"cancelled", "canceled", "failed", "refunded"}
 
 
 def source_ref(product_id):
@@ -356,6 +358,8 @@ def fulfill_order(key, order, test=False):
     purchased = result["order"]
     code = purchased.get("orderCode")
     code = code if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", code) else None
+    if purchased.get("status") in SUPPLIER_CANCELLED:
+        return Fulfillment("rejected", provider_code=code)
     if purchased.get("status") == "paid" and inputs and code:
         return Fulfillment("supplier_pending", provider_code=code, delay=300)
     if purchased.get("status") == "completed" and inputs and not result.get("delivery"):
@@ -394,6 +398,6 @@ def check_supplier_order(key, code):
     if isinstance(orders, list) and len(orders) == 1 and isinstance(row := orders[0], dict) and row.get("orderCode") == code:
         if row.get("status") == "completed":
             return Fulfillment("fulfilled", provider_code=code)
-        if row.get("status") in {"cancelled", "canceled", "failed", "refunded"}:
-            return Fulfillment("review", provider_code=code)
+        if row.get("status") in SUPPLIER_CANCELLED:
+            return Fulfillment("rejected", provider_code=code)
     return Fulfillment("supplier_pending", provider_code=code, delay=delay)
