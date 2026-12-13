@@ -6,9 +6,9 @@ from collections import deque
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
+from http.client import HTTPException, HTTPSConnection, RemoteDisconnected
+import threading
 from time import monotonic, sleep, time
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from app.bot.i18n import EN_ORDER_STATES, EN_TOPUP_STATES, LANGUAGES, MESSAGES, translator
@@ -66,7 +66,30 @@ class TelegramError(Exception):
 class Telegram:
     def __init__(self, settings):
         environment = "test/" if settings.test else ""
-        self.endpoint = f"https://api.telegram.org/bot{settings.token}/{environment}"
+        self.path = f"/bot{settings.token}/{environment}"
+        # One kept-alive connection per thread: a new TLS handshake to Telegram costs most of a call.
+        self.local = threading.local()
+
+    def post(self, method, content, content_type, timeout):
+        for attempt in range(2):
+            connection = getattr(self.local, "connection", None)
+            reused = connection is not None
+            if connection is None:
+                connection = self.local.connection = HTTPSConnection("api.telegram.org", timeout=timeout)
+            elif connection.sock is not None:
+                connection.sock.settimeout(timeout)
+            connection.timeout = timeout
+            try:
+                connection.request("POST", self.path + method, content, {"Content-Type": content_type})
+                response = connection.getresponse()
+                return response.status, response.read()
+            except (HTTPException, OSError) as error:
+                connection.close()
+                self.local.connection = None
+                # Only an idle connection the server already closed is safe to resend on.
+                stale = isinstance(error, (RemoteDisconnected, BrokenPipeError, ConnectionResetError))
+                if not (reused and stale and attempt == 0):
+                    raise TelegramError(0, "Mất kết nối với Telegram") from None
 
     def call(self, method, *, request_timeout=5, **params):
         attachment = next((key for key in ("photo", "document") if isinstance(params.get(key), bytes)), None)
@@ -88,18 +111,11 @@ class Telegram:
         else:
             content = json.dumps(params, ensure_ascii=False).encode("utf-8")
             content_type = "application/json"
-        request = Request(self.endpoint + method, data=content, headers={"Content-Type": content_type})
+        status, body = self.post(method, content, content_type, request_timeout)
         try:
-            with urlopen(request, timeout=request_timeout) as response:
-                result = json.load(response)
-        except HTTPError as error:
-            with error:
-                try:
-                    result = json.load(error)
-                except (OSError, ValueError):
-                    raise TelegramError(error.code, "Phản hồi HTTP không hợp lệ") from None
-        except (URLError, OSError, ValueError):
-            raise TelegramError(0, "Mất kết nối với Telegram") from None
+            result = json.loads(body)
+        except ValueError:
+            raise TelegramError(status if status != 200 else 0, "Phản hồi HTTP không hợp lệ") from None
         if not result.get("ok"):
             raise TelegramError(result.get("error_code", 0), result.get("description", ""),
                                 result.get("parameters", {}).get("retry_after", 0))
