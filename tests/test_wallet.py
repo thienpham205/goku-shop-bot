@@ -104,7 +104,7 @@ class WalletTests(TestCase):
         job = self.orders.next_job()
         self.assertEqual(job["state"], AWAITING_SUPPLIER_FUNDS)
         self.assertEqual(job["order_id"], original_job["order_id"])
-        self.orders.finish(job, Fulfillment("fulfilled", "fixture-delivery", "CANBOSO123"))
+        self.orders.finish(job, Fulfillment("fulfilled", "fixture-delivery", "PROVIDER123"))
         self.assertEqual(self.orders.get(order["code"], 200)["state"], "fulfilled")
         self.assertEqual(self.orders.notice()["code"], order["code"])
 
@@ -362,7 +362,10 @@ class WalletTests(TestCase):
         self.bot.process_bank_work()
         self.orders.record_topup(row["code"], ("fixture-1", 50_500, row["created"]))
         self.assertEqual(self.orders.balance(200), 50_500)
-        self.assertIn("Đã cộng ví", self.api.sent("sendMessage")[-1]["text"])
+        to_buyer = [sent for sent in self.api.sent("sendMessage") if sent["chat_id"] == 200]
+        self.assertIn("Đã cộng ví", to_buyer[-1]["text"])
+        self.assertIn("💰 Nạp ví", self.api.sent("sendMessage")[-1]["text"])  # the shop admin hears of it too
+        self.assertEqual(self.api.sent("sendMessage")[-1]["chat_id"], 100)
         self.click(f"wt:{row['code']}", buyer=201)
         self.assertIn("Không tìm thấy", self.api.sent("sendMessage")[-1]["text"])
         self.assertEqual(self.orders.balance(201), 0)

@@ -172,7 +172,7 @@ def parse_source_listing(value):
     if not SOURCE_PAGE.fullmatch(page) or stock not in {"0", "1"}:
         return None
     valid = ((view == "b" and key in BRANDS) or (view == "t" and (key in GROUPS or key == "all"))
-             or (view == "q" and SEARCH_TERM.fullmatch(key)))
+             or (view == "f" and key == "all") or (view == "q" and SEARCH_TERM.fullmatch(key)))
     return (view, key) if valid else None
 
 
@@ -328,10 +328,22 @@ class ShopBot:
         self.crypto_topup_prompts = {}
         self.purchase_drafts = {}
         self.balance_retry_after = 0
+        self.warranty_prompts = {}
+        self.broadcast_retry_at = 0
 
     def send(self, chat, text, **params):
         return self.api.call("sendMessage", chat_id=chat, text=text,
                              link_preview_options={"is_disabled": True}, **params)
+
+    def notify_admins(self, text, photo=None):
+        for admin in self.settings.admin_ids:
+            try:
+                if photo:
+                    self.api.call("sendPhoto", chat_id=admin, photo=photo, caption=text[:1024])
+                else:
+                    self.send(admin, text)
+            except TelegramError as error:
+                LOG.warning("Chưa báo được cho quản trị viên (%s)", error.code)
 
     def show(self, chat, text, rows, message_id=None, **params):
         if message_id is None:
@@ -567,6 +579,9 @@ class ShopBot:
                 title = f"{BRAND_MARKERS.get(key, '🔹')} {title}"
             brand_buttons.append(button(title, f"b:{key}", icon=icon))
         rows = [brand_buttons[index:index + 3] for index in range(0, len(brand_buttons), 3)]
+        featured = set(self.bank_orders.featured()) if self.bank_orders else set()
+        if any(product.product_id in featured for product in products):
+            rows.insert(0, [button(t("featured"), "sl:f:0:0:all")])
         footer = []
         if products:
             footer.append([button(t("search"), "sourcefind"), button(t("by_type"), "sourcetypes")])
@@ -599,6 +614,11 @@ class ShopBot:
             results = stock if key == "all" else [entry for entry in stock if entry[0].group == key]
             heading = t("all_products" if key == "all" else f"group_{key}")
             back = "source" if key == "all" else "sourcetypes"
+        elif view == "f":
+            position = {product_id: index for index, product_id in enumerate(self.bank_orders.featured())}
+            results = sorted((entry for entry in stock if entry[0].product_id in position),
+                             key=lambda entry: position[entry[0].product_id])
+            heading, back = t("featured"), "source"
         else:
             terms = key.split()
             results = []
@@ -1326,10 +1346,106 @@ class ShopBot:
 
     def warranty(self, chat):
         t = translator(self.store.language(chat))
+        delivered = [row for row in self.bank_orders.history(chat) if row["state"] == "fulfilled"] if self.bank_orders else []
+        if delivered:
+            rows = [[button(f"🛠 {row['title'][:40]}", f"wq:{row['code']}")] for row in delivered[:6]]
+            self.show(chat, t("warranty_choose"), rows + [[button(t("menu"), "home")]])
+            return
         text = t("warranty_help")
         if self.settings.support_username:
             text += "\n" + t("contact_support", user=self.settings.support_username)
         self.send(chat, text)
+
+    def request_warranty(self, chat, code):
+        t = translator(self.store.language(chat))
+        order = self.bank_orders.get(code, chat) if self.bank_orders else None
+        if not order or order["state"] != "fulfilled":
+            self.send(chat, t("warranty_unavailable"))
+            return
+        if self.store.open_warranty(code):
+            self.send(chat, t("warranty_exists", order=code))
+            return
+        prompt = self.send(chat, t("warranty_prompt", order=code), reply_markup={"force_reply": True})
+        self.warranty_prompts[chat] = (code, monotonic() + 900, prompt.get("message_id") if isinstance(prompt, dict) else None)
+
+    def submit_warranty(self, chat, order_code, note, photo):
+        t = translator(self.store.language(chat))
+        self.warranty_prompts.pop(chat, None)
+        order = self.bank_orders.get(order_code, chat)
+        if not order or order["state"] != "fulfilled":
+            self.send(chat, t("warranty_unavailable"))
+            return
+        code = self.store.create_warranty(order_code, chat, note, photo)
+        if code is None:
+            self.send(chat, t("warranty_exists", order=order_code))
+            return
+        self.send(chat, t("warranty_sent", code=code))
+        if self.settings.notify_warranty:
+            self.notify_admins(f"🛠 Yêu cầu bảo hành {code}\nĐơn {order_code} · {order['title']}\nKhách {chat}\n\n{note}", photo)
+
+    def process_warranty_notices(self):
+        row = self.store.warranty_notice()
+        if row is None:
+            return False
+        t = translator(self.store.language(row["buyer"]))
+        try:
+            self.send(row["buyer"], t("warranty_resolved", code=row["code"], order=row["order_code"], reply=escape(row["reply"])),
+                      parse_mode="HTML", protect_content=True)
+        except TelegramError as error:
+            if error.code in {0, 429} or error.code >= 500:
+                raise  # Telegram is unavailable: retry on a later loop
+            # The customer blocked the bot or left: there is nobody to tell.
+        self.store.warranty_notified(row["code"])
+        return True
+
+    def process_broadcast(self, budget=1.5):
+        if self.broadcast_retry_at > monotonic():
+            return True
+        job = self.store.broadcast_work()
+        if job is None:
+            return False
+        targets = self.store.broadcast_targets(job, 20)
+        if not targets:
+            self.store.finish_broadcast(job["id"])
+            return False
+        deadline = monotonic() + budget
+        file_id = job["file_id"]
+        for target in targets:
+            if monotonic() > deadline:
+                break
+            user_id = target["user_id"]
+            sent = None
+            try:
+                if job["state"] == "unpinning":
+                    self.api.call("unpinChatMessage", chat_id=user_id, message_id=target["message_id"])
+                elif job["photo"] is not None:
+                    sent = self.api.call("sendPhoto", chat_id=user_id, photo=file_id or job["photo"], caption=job["text"])
+                    if not file_id and isinstance(sent, dict) and sent.get("photo"):
+                        file_id = sent["photo"][-1]["file_id"]
+                        self.store.keep_broadcast_file(job["id"], file_id)
+                else:
+                    sent = self.api.call("sendMessage", chat_id=user_id, text=job["text"],
+                                         link_preview_options={"is_disabled": True})
+            except TelegramError as error:
+                if error.code in {0, 429} or error.code >= 500:
+                    self.broadcast_retry_at = monotonic() + max(5, error.retry_after)
+                    return True
+                if job["state"] == "unpinning":
+                    self.store.advance_unpin(job["id"], user_id)
+                else:
+                    self.store.record_broadcast(job["id"], user_id, delivered=False)
+                continue
+            if job["state"] == "unpinning":
+                self.store.advance_unpin(job["id"], user_id)
+                continue
+            message_id = sent.get("message_id") if isinstance(sent, dict) else None
+            if job["pin"] and message_id:
+                try:
+                    self.api.call("pinChatMessage", chat_id=user_id, message_id=message_id, disable_notification=True)
+                except TelegramError as error:
+                    LOG.warning("Chưa ghim được thông báo (%s)", error.code)
+            self.store.record_broadcast(job["id"], user_id, message_id, pinned=bool(job["pin"] and message_id))
+        return True
 
     def precheckout(self, query):
         ok = (not self.bank_orders and query["currency"] == "XTR" and bool(self.settings.admin_ids)
@@ -1350,8 +1466,9 @@ class ShopBot:
         refresh = parse_source_listing(value) if action == "rs" and private_message and type(message_id) is int else None
         toast = ({"text": translator(self.store.language(chat))("refresh_products_loading")} if refresh else {})
         self.api.call("answerCallbackQuery", callback_query_id=query["id"], **toast)
-        if not private_message:
+        if not private_message or (self.store.is_blocked(chat) and chat not in self.settings.admin_ids):
             return
+        self.warranty_prompts.pop(chat, None)
         self.store.remember_customer(query["from"])
         if refresh:
             self.refresh_source_listing(chat, message_id, refresh, int(value.split(":", 2)[1]))
@@ -1400,6 +1517,8 @@ class ShopBot:
             self.support(chat)
         elif action == "warranty":
             self.warranty(chat)
+        elif action == "wq" and re.fullmatch(r"TMS[0-9A-F]{12}", value):
+            self.request_warranty(chat, value)
         elif action in {"source", "sourceopen", "sourcenew"}:
             if not value or SOURCE_PAGE.fullmatch(value):
                 self.source_catalog(chat, None if action == "sourcenew" else message_id)
@@ -1461,6 +1580,8 @@ class ShopBot:
         if message.get("chat", {}).get("type") != "private":
             return
         chat = message["chat"]["id"]
+        if self.store.is_blocked(chat) and chat not in self.settings.admin_ids:
+            return
         sender = message.get("from") or message["chat"]
         if sender.get("id") == chat:
             self.store.remember_customer(sender)
@@ -1477,6 +1598,13 @@ class ShopBot:
         replied = message.get("reply_to_message", {})
         sender = replied.get("from", {})
         bot_reply = sender.get("is_bot") and sender.get("username", "").casefold() == self.username.casefold()
+        warranty_prompt = self.warranty_prompts.get(chat)
+        note = (message.get("text") or message.get("caption") or "").strip()
+        photo = message.get("photo")
+        if (warranty_prompt and warranty_prompt[1] > monotonic() and (note or photo) and not note.startswith("/")
+                and (not replied or (bot_reply and replied.get("message_id") == warranty_prompt[2]))):
+            self.submit_warranty(chat, warranty_prompt[0], note[:1000] or "(ảnh)", photo[-1]["file_id"] if photo else None)
+            return
         crypto_prompt = self.crypto_topup_prompts.get(chat)
         if (text and not text.startswith("/") and crypto_prompt and crypto_prompt[1] > monotonic()
                 and (not replied or (bot_reply and replied.get("message_id") == crypto_prompt[2]))):
@@ -1530,10 +1658,12 @@ class ShopBot:
                 self.prompt_topup(chat)
         elif command == "/huy":
             cancelled_purchase = self.purchase_drafts.pop(chat, None) is not None
+            cancelled_warranty = self.warranty_prompts.pop(chat, None) is not None
             self.topup_prompts.pop(chat, None)
             self.crypto_topup_prompts.pop(chat, None)
             t = translator(self.store.language(chat))
-            self.send(chat, t("purchase_cancelled" if cancelled_purchase else "topup_cancelled"))
+            self.send(chat, t("purchase_cancelled" if cancelled_purchase else
+                              "warranty_cancelled" if cancelled_warranty else "topup_cancelled"))
         elif command == "/warranty":
             self.warranty(chat)
         elif command == "/id":
@@ -1559,6 +1689,8 @@ class ShopBot:
                 self.bank_orders.record_transfer(job["code"], result)
             else:
                 self.bank_orders.finish(job, result)
+        # No supplier job is in flight here, so a cancelled order cannot also be bought.
+        self.bank_orders.apply_cancellations()
         notice = self.bank_orders.notice()
         if notice:
             try:
@@ -1567,6 +1699,10 @@ class ShopBot:
                 self.bank_orders.notified(notice["code"], False)
             else:
                 self.bank_orders.notified(notice["code"], True)
+                if self.settings.notify_orders and notice["state"] in {"fulfilled", "review"}:
+                    heading = "🛒 Đơn mới" if notice["state"] == "fulfilled" else "⚠️ Đơn cần đối soát"
+                    self.notify_admins(f"{heading} {notice['code']}\n{notice['title']} ×{notice['quantity']} · "
+                                       f"{vnd(notice['amount'])}\nKhách {notice['buyer']}")
         deposit = self.bank_orders.topup_notice()
         if deposit:
             try:
@@ -1575,6 +1711,9 @@ class ShopBot:
                 self.bank_orders.topup_notified(deposit["code"], False)
             else:
                 self.bank_orders.topup_notified(deposit["code"], True)
+                if self.settings.notify_orders and deposit["state"] == "credited":
+                    credit = deposit["received_amount"] if deposit["channel"] == "sepay" else deposit["amount"]
+                    self.notify_admins(f"💰 Nạp ví {deposit['code']} · {vnd(credit)}\nKhách {deposit['buyer']}")
         job = self.bank_orders.next_job()
         if job:
             if job.get("kind") == "topup" and job["channel"] in BINANCE_CHANNELS:
@@ -1649,7 +1788,10 @@ class ShopBot:
                 sepay_pending = self.process_sepay_lookup()
                 self.process_catalog_sync()
                 catalog_pending = self.process_catalog_work()
-                if (bank_pending or sepay_pending or catalog_pending or self.catalog_refreshes) and poll_timeout:
+                broadcast_pending = self.process_broadcast()
+                warranty_pending = self.process_warranty_notices()
+                if (bank_pending or sepay_pending or catalog_pending or broadcast_pending or warranty_pending
+                        or self.catalog_refreshes) and poll_timeout:
                     poll_timeout = 1
             except TelegramError as error:
                 if error.code in {401, 404, 409}:

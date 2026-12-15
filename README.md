@@ -1,6 +1,6 @@
 # Bot Telegram GoKu Shop
 
-Bot bán hàng trực tiếp trong Telegram. Bot đồng bộ danh mục Canboso, nhận thanh toán SePay, đối soát nạp USDT và giao hàng trong chat.
+Bot bán hàng trực tiếp trong Telegram. Bot đồng bộ danh mục nguồn hàng, nhận thanh toán SePay, đối soát nạp USDT và giao hàng trong chat.
 
 Web quản trị nằm ở repo riêng và dùng chung cơ sở dữ liệu SQLite trên máy chạy bot. [goku-shop-admin](https://github.com/thienpham205/goku-shop-admin)
 
@@ -47,7 +47,7 @@ Bot tính số lượng từ các mã riêng biệt đã nhập. `/product` vớ
 
 Khách có thể dùng `/orders` để lấy lại mã. Quản trị viên có thể hoàn Stars bằng `/refund MA_DON`. Mã đã cấp vẫn được đánh dấu đã bán sau khi hoàn tiền.
 
-## Đồng bộ danh mục Canboso
+## Đồng bộ danh mục nguồn hàng
 
 Điền khóa mới vào `CANBOSO_API_KEY` trong `.env`. Bot lấy danh mục khi khởi động và mỗi 900 giây. Đổi `CANBOSO_SYNC_SECONDS` để chỉnh khoảng thời gian, hoặc đặt `0` để chỉ đồng bộ khi quản trị viên gửi `/sync` hay bấm **Đồng bộ**. **Mua hàng** hiển thị các nhóm theo thương hiệu khi kho riêng trống. Bấm vào một nhóm để xem các gói của nhóm đó. Khách có thể chuyển sang **Theo loại**, lọc hàng còn kho hoặc tìm bằng nút **Tìm sản phẩm** và lệnh `/search Canva`. Nếu shop có sản phẩm riêng, khách chọn **Danh mục sản phẩm** hoặc gửi `/source`.
 
@@ -57,11 +57,11 @@ Khách có thể dùng `/orders` để lấy lại mã. Quản trị viên có t
 py -3 -m app.main --sync-products
 ```
 
-Khi Canboso trả về `availability.available = null`, bot hiển thị **∞** và cho đặt hàng theo giá API. Shop vẫn có thể giới hạn số lượng bán. Tồn kho bằng 0 thì bot ẩn sản phẩm. Các gói slot yêu cầu email vẫn nhận một email cho mỗi đơn.
+Khi nguồn hàng trả về `availability.available = null`, bot hiển thị **∞** và cho đặt hàng theo giá API. Shop vẫn có thể giới hạn số lượng bán. Tồn kho bằng 0 thì bot ẩn sản phẩm. Các gói slot yêu cầu email vẫn nhận một email cho mỗi đơn.
 
 Mục **Gemini** ưu tiên chín gói trong `app/bot/navigation.py` theo tên sản phẩm. Gói Google One 100GB hiện trong cả hai mục Gemini và Google One, dùng chung mã hàng và giới hạn bán.
 
-Canboso cung cấp danh mục, giá, tồn kho và điều kiện mua. Bot giữ bản đồng bộ gần nhất trong `data/canboso.sqlite3` khi API lỗi. Với gói hỗ trợ thanh toán VND, bot dùng giá Canboso, kiểm tra số dư nhập hàng và đặt hàng sau khi xác nhận thanh toán. [Swagger Canboso](https://canboso.com/api/swagger/)
+API nguồn hàng cung cấp danh mục, giá, tồn kho và điều kiện mua. Bot giữ bản đồng bộ gần nhất trong tệp SQLite danh mục cạnh cơ sở dữ liệu cửa hàng khi API lỗi. Với gói hỗ trợ thanh toán VND, bot dùng giá nguồn hàng, kiểm tra số dư nhập hàng và đặt hàng sau khi xác nhận thanh toán.
 
 `app/assets/brand-icons.json` lưu bộ emoji Telegram cho logo trên nút. Bot gắn logo trực tiếp vào nút nếu có quyền dùng emoji tùy chỉnh và dùng biểu tượng nhận diện có sẵn khi cần. Hình nhận diện lấy từ trang của từng thương hiệu cùng các bộ icon công khai. [Telegram Bot API](https://core.telegram.org/bots/api#inlinekeyboardbutton) · [Simple Icons](https://github.com/simple-icons/simple-icons) · [Lobe Icons](https://github.com/lobehub/lobe-icons) · [Devicon](https://github.com/devicons/devicon)
 
@@ -73,9 +73,9 @@ Dữ liệu lưu trong `data/shop-<bot_id>.sqlite3`. File chứa mã hàng và d
 py -3 -m unittest discover -v
 ```
 
-Bộ kiểm thử dùng SQLite thật cùng phản hồi giả lập của Telegram và Canboso. Để thử thanh toán trên máy chủ thử nghiệm của Telegram, cần bot và tài khoản trên môi trường test của Telegram, sau đó đặt `TELEGRAM_TEST=1`. Cơ sở dữ liệu đơn hàng test được lưu riêng. [Môi trường thử nghiệm của Telegram](https://core.telegram.org/bots/features#dedicated-test-environment)
+Bộ kiểm thử dùng SQLite thật cùng phản hồi giả lập của Telegram và nguồn hàng. Để thử thanh toán trên máy chủ thử nghiệm của Telegram, cần bot và tài khoản trên môi trường test của Telegram, sau đó đặt `TELEGRAM_TEST=1`. Cơ sở dữ liệu đơn hàng test được lưu riêng. [Môi trường thử nghiệm của Telegram](https://core.telegram.org/bots/features#dedicated-test-environment)
 
-Telegram quy định dùng Stars cho hàng số bán qua bot. Giá bán và hóa đơn của kho cửa hàng dùng Stars. Danh mục Canboso hiển thị giá do nguồn cung cấp theo VND hoặc USD. [Tài liệu thanh toán hàng số của Telegram](https://core.telegram.org/bots/payments-stars)
+Telegram quy định dùng Stars cho hàng số bán qua bot. Giá bán và hóa đơn của kho cửa hàng dùng Stars. Danh mục nguồn hàng hiển thị giá do nguồn cung cấp theo VND hoặc USD. [Tài liệu thanh toán hàng số của Telegram](https://core.telegram.org/bots/payments-stars)
 
 ## Đối soát SePay trên Telegram
 
@@ -90,7 +90,7 @@ Trong `.env`, điền `SEPAY_API_TOKEN` từ SePay và `SEPAY_BANK_ACCOUNT_ID` l
 
 Bot nhận thanh toán trực tiếp bằng QR theo mã đơn. Ba biến `SEPAY_QR_ACCOUNT`, `SEPAY_QR_BANK`, `SEPAY_QR_PREFIX` dùng để tạo QR, còn `SEPAY_API_TOKEN` và `SEPAY_BANK_ACCOUNT_ID` dùng để đọc tiền vào từ đúng tài khoản. Với VietinBank dùng nội dung bắt đầu bằng `SEVQR` khi SePay yêu cầu tiền tố này.
 
-Giá bán của các gói tài khoản, nâng cấp và suất đăng ký lấy từ API Canboso. Khách nhập email nhận lời mời hoặc mã tài khoản nếu gói yêu cầu. Đơn chờ nhà cung cấp hoàn tất có trạng thái **Đơn đang được xử lý**. Đơn lệch số tiền, đến muộn hoặc chưa xác định kết quả giao hàng hiển thị **Cần đối soát**.
+Giá bán của các gói tài khoản, nâng cấp và suất đăng ký lấy từ API nguồn hàng. Khách nhập email nhận lời mời hoặc mã tài khoản nếu gói yêu cầu. Đơn chờ nhà cung cấp hoàn tất có trạng thái **Đơn đang được xử lý**. Đơn lệch số tiền, đến muộn hoặc chưa xác định kết quả giao hàng hiển thị **Cần đối soát**.
 
 [Quy định thanh toán hàng số của Telegram](https://core.telegram.org/bots/payments-stars)
 
@@ -109,4 +109,4 @@ Khởi động lại bot sau khi điền cấu hình. Khách nhập lượng USD
 
 Mở **Ví** bằng nút ở menu hoặc lệnh `/vi`. Chọn **Nạp tiền** và nhập số tiền VND, hoặc gửi `/nap 50000`. Bot gửi QR VietQR kèm mã nạp riêng. Ví chỉ cộng tiền khi giao dịch đến đúng tài khoản SePay, đúng mã nạp, đúng số tiền và đúng hạn hiển thị. Các khoản lệch hoặc đến muộn xuất hiện trong mục **Nạp ví** của trang quản trị để đối soát.
 
-Với gói đủ điều kiện mua, nút **Mua ngay** hiện QR SePay. Nút **Mua qua ví** hiện số dư và yêu cầu xác nhận trước khi trừ tiền. Nếu giá Canboso đổi, khách cần mở lại gói để lấy giá mới. Nếu nhà cung cấp xác nhận không nhận đơn, số tiền mua từ ví được hoàn về ví. Tình huống chưa rõ kết quả giao hàng xuất hiện ở trạng thái cần đối soát.
+Với gói đủ điều kiện mua, nút **Mua ngay** hiện QR SePay. Nút **Mua qua ví** hiện số dư và yêu cầu xác nhận trước khi trừ tiền. Nếu giá nguồn hàng đổi, khách cần mở lại gói để lấy giá mới. Nếu nhà cung cấp xác nhận không nhận đơn, số tiền mua từ ví được hoàn về ví. Tình huống chưa rõ kết quả giao hàng xuất hiện ở trạng thái cần đối soát.

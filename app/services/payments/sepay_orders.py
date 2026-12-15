@@ -35,6 +35,11 @@ STATES = {
 }
 
 
+# Never 'sending' or 'supplier_pending': a supplier purchase may already be under way.
+CANCELLABLE = ("pending", "paid", AWAITING_SUPPLIER_FUNDS, "review")
+CANCELLABLE_SQL = ",".join(f"'{state}'" for state in CANCELLABLE)
+
+
 class SupplierFundsUnavailable(Exception):
     pass
 
@@ -133,6 +138,12 @@ class BankOrders:
                 self.db.execute("ALTER TABLE bank_orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1")
             if "purchase_data" not in order_columns:
                 self.db.execute("""ALTER TABLE bank_orders ADD COLUMN purchase_data TEXT NOT NULL DEFAULT '{"quantity":1}'""")
+            if "cancel_requested" not in order_columns:
+                self.db.execute("ALTER TABLE bank_orders ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
+            offer_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(bank_offers)")}
+            if "featured" not in offer_columns:
+                # 0 is not featured; otherwise the time it was featured, which orders the featured list.
+                self.db.execute("ALTER TABLE bank_offers ADD COLUMN featured INTEGER NOT NULL DEFAULT 0")
             if "received_amount" not in order_columns:
                 self.db.execute("ALTER TABLE bank_orders ADD COLUMN received_amount INTEGER")
                 self.db.execute("""
@@ -169,12 +180,49 @@ class BankOrders:
     def offers(self):
         return {row["product_id"]: row for row in self.db.execute("SELECT * FROM bank_offers")}
 
-    def save_offer(self, product_id, price, stock_limit):
+    def save_offer(self, product_id, price, stock_limit, featured=None):
+        now = int(time())
         with self.db:
             self.db.execute("""
-                INSERT INTO bank_offers(product_id, price, stock_limit) VALUES (?, ?, ?)
-                ON CONFLICT(product_id) DO UPDATE SET price=excluded.price, stock_limit=excluded.stock_limit
-            """, (product_id, price, stock_limit))
+                INSERT INTO bank_offers(product_id, price, stock_limit, featured) VALUES (?, ?, ?, ?)
+                ON CONFLICT(product_id) DO UPDATE SET price=excluded.price, stock_limit=excluded.stock_limit,
+                    featured=CASE WHEN ? IS NULL THEN bank_offers.featured WHEN ? = 0 THEN 0
+                                  WHEN bank_offers.featured > 0 THEN bank_offers.featured ELSE ? END
+            """, (product_id, price, stock_limit, now if featured else 0, featured, int(bool(featured)), now))
+
+    def featured(self):
+        return [row[0] for row in self.db.execute(
+            "SELECT product_id FROM bank_offers WHERE featured>0 ORDER BY featured, product_id")]
+
+    def request_cancel(self, code):
+        with self.db:
+            return self.db.execute(f"""
+                UPDATE bank_orders SET cancel_requested=1 WHERE code=? AND state IN ({CANCELLABLE_SQL})
+            """, (code,)).rowcount == 1
+
+    def apply_cancellations(self):
+        """Cancel what the shop asked to cancel; only called while no supplier job is in flight."""
+        now = int(time())
+        with self.transaction():
+            rows = self.db.execute(f"""
+                SELECT o.code, o.buyer, o.state, coalesce(-l.delta, o.received_amount) AS paid FROM bank_orders AS o
+                LEFT JOIN wallet_ledger AS l ON l.kind='purchase' AND l.reference=o.code
+                WHERE o.cancel_requested=1 AND o.state IN ({CANCELLABLE_SQL})
+            """).fetchall()
+            for row in rows:
+                if row["paid"]:
+                    self.db.execute("""
+                        UPDATE bank_orders SET state='refunded', notified=0, checked_after=0 WHERE code=?
+                    """, (row["code"],))
+                    self.db.execute("""
+                        INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'refund',?,?,?)
+                    """, (row["buyer"], row["code"], row["paid"], now))
+                else:
+                    # Unpaid: expire it, so a transfer that still arrives is refunded to the wallet.
+                    self.db.execute("UPDATE bank_orders SET state='expired', checked_after=? WHERE code=?",
+                                    (now + LATE_CHECK_SECONDS, row["code"]))
+            self.db.execute("UPDATE bank_orders SET cancel_requested=0 WHERE cancel_requested=1")
+        return len(rows)
 
     def remaining(self, product, offer):
         count = product.stock

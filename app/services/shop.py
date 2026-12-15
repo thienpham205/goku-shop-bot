@@ -64,6 +64,41 @@ class ShopStore:
             CREATE INDEX IF NOT EXISTS payments_order ON payments(order_id);
 
             CREATE INDEX IF NOT EXISTS orders_holds ON orders(hold_until);
+            CREATE TABLE IF NOT EXISTS bot_blocked (
+                user_id INTEGER PRIMARY KEY,
+                created INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS broadcasts (
+                id INTEGER PRIMARY KEY,
+                text TEXT NOT NULL,
+                photo BLOB,
+                file_id TEXT,
+                pin INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'sending' CHECK (state IN ('sending', 'done', 'unpinning', 'unpinned')),
+                cursor INTEGER NOT NULL DEFAULT 0,
+                sent INTEGER NOT NULL DEFAULT 0,
+                failed INTEGER NOT NULL DEFAULT 0,
+                created INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS broadcast_messages (
+                broadcast_id INTEGER NOT NULL REFERENCES broadcasts(id),
+                user_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                PRIMARY KEY (broadcast_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS warranty_requests (
+                code TEXT PRIMARY KEY,
+                order_code TEXT NOT NULL,
+                buyer INTEGER NOT NULL,
+                note TEXT NOT NULL,
+                photo TEXT,
+                state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'resolved')),
+                reply TEXT,
+                created INTEGER NOT NULL,
+                resolved INTEGER,
+                notified INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS warranty_open_order ON warranty_requests(order_code) WHERE state='open';
         """)
         with self.transaction():
             columns = {column["name"] for column in self.db.execute("PRAGMA table_info(products)")}
@@ -253,3 +288,96 @@ class ShopStore:
             JOIN orders AS o ON o.id=p.order_id LEFT JOIN inventory AS i ON i.id=o.item_id
             WHERE p.buyer=? AND (? IS NULL OR p.order_id=?) ORDER BY p.rowid DESC LIMIT 10
         """, (buyer, order_id, order_id)).fetchall()
+
+    def is_blocked(self, user_id):
+        return self.db.execute("SELECT 1 FROM bot_blocked WHERE user_id=?", (user_id,)).fetchone() is not None
+
+    def set_blocked(self, user_id, blocked):
+        with self.db:
+            if blocked:
+                self.db.execute("INSERT OR IGNORE INTO bot_blocked VALUES (?, ?)", (user_id, int(time())))
+            else:
+                self.db.execute("DELETE FROM bot_blocked WHERE user_id=?", (user_id,))
+
+    def create_broadcast(self, text, photo=None, pin=False):
+        with self.db:
+            return self.db.execute("INSERT INTO broadcasts(text, photo, pin, created) VALUES (?, ?, ?, ?)",
+                                   (text, photo, int(pin), int(time()))).lastrowid
+
+    def broadcast_work(self):
+        return self.db.execute("""
+            SELECT * FROM broadcasts WHERE state IN ('sending', 'unpinning') ORDER BY id LIMIT 1
+        """).fetchone()
+
+    def broadcast_targets(self, job, limit):
+        # Recipients are walked in user_id order, so the cursor survives restarts without repeats.
+        if job["state"] == "unpinning":
+            return self.db.execute("""
+                SELECT user_id, message_id FROM broadcast_messages WHERE broadcast_id=? AND user_id>?
+                ORDER BY user_id LIMIT ?
+            """, (job["id"], job["cursor"], limit)).fetchall()
+        return self.db.execute("""
+            SELECT user_id, NULL AS message_id FROM bot_customers
+            WHERE user_id>? AND user_id NOT IN (SELECT user_id FROM bot_blocked) ORDER BY user_id LIMIT ?
+        """, (job["cursor"], limit)).fetchall()
+
+    def record_broadcast(self, job_id, user_id, message_id=None, *, delivered=True, pinned=False):
+        with self.db:
+            self.db.execute("""
+                UPDATE broadcasts SET cursor=?, sent=sent+?, failed=failed+? WHERE id=? AND state='sending'
+            """, (user_id, int(delivered), int(not delivered), job_id))
+            if pinned:
+                self.db.execute("INSERT OR IGNORE INTO broadcast_messages VALUES (?, ?, ?)", (job_id, user_id, message_id))
+
+    def advance_unpin(self, job_id, user_id):
+        with self.db:
+            self.db.execute("UPDATE broadcasts SET cursor=? WHERE id=? AND state='unpinning'", (user_id, job_id))
+
+    def keep_broadcast_file(self, job_id, file_id):
+        # Telegram keeps the upload, so the stored bytes are no longer needed (an empty blob still marks a photo).
+        with self.db:
+            self.db.execute("UPDATE broadcasts SET file_id=?, photo=x'' WHERE id=?", (file_id, job_id))
+
+    def finish_broadcast(self, job_id):
+        with self.db:
+            self.db.execute("""
+                UPDATE broadcasts SET state=CASE state WHEN 'sending' THEN 'done' ELSE 'unpinned' END, cursor=0
+                WHERE id=? AND state IN ('sending', 'unpinning')
+            """, (job_id,))
+
+    def request_unpin(self, job_id):
+        with self.db:
+            return self.db.execute("""
+                UPDATE broadcasts SET state='unpinning', cursor=0 WHERE id=? AND state='done' AND pin=1
+            """, (job_id,)).rowcount == 1
+
+    def create_warranty(self, order_code, buyer, note, photo=None):
+        code = "WRM" + uuid4().hex[:12].upper()
+        try:
+            with self.db:
+                self.db.execute("""
+                    INSERT INTO warranty_requests(code, order_code, buyer, note, photo, created) VALUES (?, ?, ?, ?, ?, ?)
+                """, (code, order_code, buyer, note, photo, int(time())))
+        except sqlite3.IntegrityError:
+            return None  # this order already has an open request
+        return code
+
+    def open_warranty(self, order_code):
+        return self.db.execute("SELECT code FROM warranty_requests WHERE order_code=? AND state='open'",
+                               (order_code,)).fetchone()
+
+    def resolve_warranty(self, code, reply):
+        with self.db:
+            return self.db.execute("""
+                UPDATE warranty_requests SET state='resolved', reply=?, resolved=?, notified=0
+                WHERE code=? AND state='open'
+            """, (reply, int(time()), code)).rowcount == 1
+
+    def warranty_notice(self):
+        return self.db.execute("""
+            SELECT * FROM warranty_requests WHERE state='resolved' AND notified=0 ORDER BY resolved LIMIT 1
+        """).fetchone()
+
+    def warranty_notified(self, code):
+        with self.db:
+            self.db.execute("UPDATE warranty_requests SET notified=1 WHERE code=?", (code,))

@@ -239,12 +239,50 @@ class SupplierCatalog:
                     products TEXT NOT NULL
                 )
             """)
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS catalog_events (
+                    id INTEGER PRIMARY KEY,
+                    created INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    seen INTEGER NOT NULL DEFAULT 0
+                )
+            """)
 
     def close(self):
         self.db.close()
 
+    def changes(self, old, new):
+        before = {product.product_id: product for product in old}
+        events = []
+        for product in new:
+            previous = before.pop(product.product_id, None)
+            if previous is None:
+                events.append(("added", product, f"Sản phẩm mới · {product.price_label()}"))
+                continue
+            if previous.name != product.name:
+                events.append(("renamed", product, f"Tên đổi từ “{previous.name}” thành “{product.name}”"))
+            if (previous.amount, previous.currency) != (product.amount, product.currency):
+                events.append(("price", product, f"Giá đổi từ {previous.price_label()} thành {product.price_label()}"))
+            if previous.stock > 0 and product.stock == 0:
+                events.append(("soldout", product, "Hết hàng"))
+            elif previous.stock == 0 and product.stock > 0:
+                events.append(("restock", product, f"Có hàng lại · {format_stock(product.stock)}"))
+        events.extend(("removed", product, "Ngừng bán tại nguồn hàng") for product in before.values())
+        return events
+
     def save(self, products):
+        _, old = self.load()
+        now = int(time())
         with self.db:
+            if old:  # the first snapshot is not news
+                self.db.executemany("""
+                    INSERT INTO catalog_events(created, kind, product_id, title, detail) VALUES (?, ?, ?, ?, ?)
+                """, ((now, kind, product.product_id, product.name, detail)
+                      for kind, product, detail in self.changes(old, products)))
+                self.db.execute("DELETE FROM catalog_events WHERE created<?", (now - 30 * 86400,))
             self.db.execute("""
                 INSERT INTO supplier_catalog (singleton, fetched_at, products) VALUES (1, ?, ?)
                 ON CONFLICT(singleton) DO UPDATE SET fetched_at=excluded.fetched_at, products=excluded.products
@@ -255,6 +293,18 @@ class SupplierCatalog:
         if row is None:
             return None, []
         return row[0], [SupplierProduct(**item) for item in json.loads(row[1])]
+
+    def events(self, limit=200):
+        return self.db.execute("""
+            SELECT id, created, kind, product_id, title, detail, seen FROM catalog_events ORDER BY id DESC LIMIT ?
+        """, (limit,)).fetchall()
+
+    def unseen(self):
+        return self.db.execute("SELECT count(*) FROM catalog_events WHERE seen=0").fetchone()[0]
+
+    def mark_seen(self):
+        with self.db:
+            self.db.execute("UPDATE catalog_events SET seen=1 WHERE seen=0")
 
 
 def accepts_quantity(product):

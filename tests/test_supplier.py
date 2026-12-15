@@ -55,7 +55,7 @@ class CatalogTests(TestCase):
         opener.assert_not_called()
         fetch.assert_not_called()
         call = opener.return_value.open
-        call.return_value = BytesIO(b'{"success":true,"order":{"status":"completed","orderCode":"CANBOSO123"},"delivery":{"accounts":[{"user":"fixture"}]}}')
+        call.return_value = BytesIO(b'{"success":true,"order":{"status":"completed","orderCode":"PROVIDER123"},"delivery":{"accounts":[{"user":"fixture"}]}}')
         self.assertEqual(fulfill_order("fixture-key", job).state, "fulfilled")
         self.assertEqual(call.call_args.args[0].get_header("Idempotency-key"), job["order_id"])
 
