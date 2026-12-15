@@ -186,6 +186,69 @@ class WalletTests(TestCase):
         self.assertEqual(json.loads(order["purchase_data"]), {"quantity": 1, "customer_accounts": ["https://example.test/invite/abc"]})
         self.assertEqual(parse_qs(urlsplit(fetch.call_args.args[0]).query)["amount"], ["60000"])
 
+    def test_gemini_featured_slots_and_google_one_are_listed_once(self):
+        names = [
+            "🔥GEMINI API 50$ 1 tháng bhf", "🔥GEMINI API 30$ 1 tháng bhf",
+            "CDK Slot Gemini Pro 5TB chính chủ 1 Năm BHF",
+            "💗Slot Gemini Pro (Có model bậc cao) 3 tháng BHF",
+            "💗Slot Gemini Pro (Có model bậc cao) 6 tháng BHF",
+            "💗Slot Gemini Pro+ 5TB Drive 12 Tháng - BH 24H",
+            "💗Slot Gemini Pro (Có model bậc cao) 1 tháng BHF",
+            "💗Slot add family Gemini Pro Fulll model 3 tháng BH 24H",
+            "Google One 100GB 1 slot A 1 năm BHF",
+        ]
+        products = [replace(self.product, product_id=str(i), name=name,
+                            available=None if 3 <= i <= 7 else 2)
+                    for i, name in enumerate(names)]
+        extra = replace(self.product, name="Gemini Extra")
+        sold_out = replace(extra, product_id="empty", available=0)
+        self.bot.sync.catalog.load = lambda: (1, [extra, sold_out, *reversed(products)])
+
+        def listing(view, key):
+            self.bot.source_listing(200, view, key)
+            rows = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+            return [row[0] for row in rows if row[0]["callback_data"].startswith("si:")]
+
+        buttons = listing("b", "gemini")
+        self.assertEqual([b["callback_data"].split(":")[1] for b in buttons],
+                         [source_ref(p.product_id) for p in [*products, extra]])
+        self.assertEqual(sum("∞" in b["text"] for b in buttons), 5)
+        self.assertIn("3 tháng", buttons[3]["text"])
+        self.assertIn("6 tháng", buttons[4]["text"])
+        self.assertEqual(len(listing("b", "google_one")), 1)
+        self.assertEqual(len(listing("t", "all")), 10)
+
+    @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
+    def test_unlimited_slot_qr_and_wallet_respect_email_and_local_cap(self, qr):
+        self.product = replace(self.product, group="slot", available=None,
+                               purchase_requirements={"quantityFixed": 1, "customerEmail": True})
+        ref = source_ref(self.product.product_id)
+        self.bot.source_detail(200, ref)
+        card = self.api.sent("sendMessage")[-1]
+        self.assertIn("∞", card["text"])
+        bank, wallet, *_ = card["reply_markup"]["inline_keyboard"]
+        self.assertEqual(wallet[0]["callback_data"], f"wc:{ref}:40000")
+        with patch.object(self.bot, "send", return_value={"message_id": 41}):
+            self.click(bank[0]["callback_data"])
+        self.assertFalse(self.orders.history(200))
+        self.purchase_reply("buyer@example.test", 41)
+        confirm = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]
+        self.click(confirm["callback_data"], message_id=42)
+        self.assertEqual(parse_qs(urlsplit(qr.call_args.args[0]).query)["amount"], ["40000"])
+        order, = self.orders.history(200)
+        inputs = {"customer_email": "buyer@example.test"}
+        self.assertEqual(json.loads(order["purchase_data"]), {"quantity": 1, **inputs})
+        self.orders.save_offer(self.product.product_id, 40000, 2)
+        self.assertEqual(self.bot.source_stock()[1][0][1], 1)
+        deposit = self.orders.create_topup(201, 100_000)
+        self.orders.record_topup(deposit["code"], ("slot-credit", 100_000, deposit["created"]))
+        buy = self.orders.create_wallet_order
+        self.assertEqual(buy(201, self.product, 40000, 43, inputs=inputs)[0], "created")
+        self.assertEqual(buy(201, self.product, 40000, 44, inputs=inputs)[0], "stock")
+        self.assertEqual(self.orders.balance(201), 60_000)
+        self.assertFalse(self.bot.source_stock()[1])
+        self.assertIsNone(self.orders.create(202, self.product, inputs=inputs))
+
     def test_slot_wallet_requires_valid_email_before_debit(self):
         self.product = replace(self.product, name="Suất đăng ký", group="slot", purchase_requirements={"customerEmail": True})
         deposit = self.orders.create_topup(200, 50_000)

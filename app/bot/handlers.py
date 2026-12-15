@@ -12,7 +12,9 @@ from time import monotonic, sleep, time
 from uuid import uuid4
 
 from app.bot.i18n import EN_ORDER_STATES, EN_TOPUP_STATES, LANGUAGES, MESSAGES, translator
-from app.bot.navigation import BRAND_MARKERS, BRANDS, brand_sort_key, product_brand, search_text
+from app.bot.navigation import (
+    BRAND_MARKERS, BRANDS, brand_sort_key, gemini_button, listing_brands, listing_label, product_brand, search_text,
+)
 from app.config import APP_DIR
 from app.services.payments.binance import (
     BINANCE_CHANNELS, USDT_UNIT, BinanceError, binance_transfer_for, usdt_label, usdt_units,
@@ -24,7 +26,7 @@ from app.services.payments.sepay_orders import (
 )
 from app.services.supplier import (
     GROUPS, CatalogError, SupplierProduct, accepts_quantity, fetch_balance, fetch_products,
-    fulfill_order, purchase_fields, purchase_parameters, sale_cost, source_ref, valid_purchase_input,
+    format_stock, fulfill_order, purchase_fields, purchase_parameters, sale_cost, source_ref, valid_purchase_input,
 )
 
 
@@ -533,7 +535,7 @@ class ShopBot:
         offers = self.bank_orders.offers() if self.bank_orders else {}
         available = []
         for product in products:
-            count = product.available or 0
+            count = product.stock
             offer = offers.get(product.product_id)
             if count > 0 and offer:
                 count = self.bank_orders.remaining(product, offer)
@@ -556,7 +558,7 @@ class ShopBot:
             rows.append([button(t("by_brand"), "source")])
             self.show(chat, f"<b>{t('product_types')}</b>", rows, message_id, parse_mode="HTML")
             return
-        brands = sorted({product_brand(product.name) for product in products}, key=brand_sort_key)
+        brands = sorted({brand for product in products for brand in listing_brands(product.name)}, key=brand_sort_key)
         brand_buttons = []
         for key in brands:
             title = t("group_other") if key == "other" else BRANDS[key]
@@ -589,7 +591,9 @@ class ShopBot:
             self.catalog_deliveries.pop(chat, None)
         _, stock = self.source_stock()
         if view == "b":
-            results = [entry for entry in stock if product_brand(entry[0].name) == key]
+            results = [entry for entry in stock if key in listing_brands(entry[0].name)]
+            if key == "gemini":
+                results.sort(key=lambda entry: gemini_button(entry[0].name)[0])
             heading, back = (t("group_other") if key == "other" else BRANDS[key]), "source"
         elif view == "t":
             results = stock if key == "all" else [entry for entry in stock if entry[0].group == key]
@@ -616,9 +620,9 @@ class ShopBot:
             return_path = f"sl:{view}:0:0:{key}"
             if len(f"{detail}:{return_path}") <= 64:
                 detail = f"{detail}:{return_path}"
-            name = item.name if len(item.name) <= 31 else item.name[:30].rstrip() + "…"
+            name = listing_label(item.name, gemini=view == "b" and key == "gemini")
             icon = self.brand_icons.get(product_brand(item.name))
-            rows.append([button(f"{name} | {item.compact_price()} | 📦 {count}", detail, icon=icon)])
+            rows.append([button(f"{name} | {item.compact_price()} | 📦 {format_stock(count)}", detail, icon=icon)])
         multi_message = (len(rows) + sum(map(len, footer_rows)) > CATALOG_BUTTON_LIMIT
                          or sum(map(catalog_row_size, rows + footer_rows)) > CATALOG_MARKUP_BUDGET)
         if multi_message:
@@ -647,8 +651,9 @@ class ShopBot:
         product, count = selected
         price = sale_cost(product) if self.bank_orders else None
         choose_quantity = price is not None and accepts_quantity(product)
-        detail = (t("price_stock", price=vnd(price), stock=count) if price is not None else
-                  t("supplier_price_stock", price=product.price_label(), stock=count))
+        stock_text = format_stock(count)
+        detail = (t("price_stock", price=vnd(price), stock=stock_text) if price is not None else
+                  t("supplier_price_stock", price=product.price_label(), stock=stock_text))
         text = f"<b>{escape(product.name)}</b>\n{t(f'group_{product.group}')}\n\n{detail}"
         promotions = product.promotion_labels(language=language)
         if promotions:
@@ -679,6 +684,7 @@ class ShopBot:
 
     def prompt_purchase_quantity(self, chat, draft, stock, *, invalid=False):
         t = translator(self.store.language(chat))
+        stock = format_stock(stock)
         text = t("quantity_prompt", name=draft.product.name, price=vnd(draft.price), stock=stock)
         if invalid:
             text = f"{t('quantity_invalid', stock=stock)}\n\n{text}"
@@ -810,7 +816,7 @@ class ShopBot:
             return
         product, count = selected
         if quantity is not None and quantity > count:
-            self.send(chat, t("quantity_changed_stock", stock=count),
+            self.send(chat, t("quantity_changed_stock", stock=format_stock(count)),
                       reply_markup=keyboard([button(t("change_quantity"), f"sq:{reference}")]))
             return
         if quantity is None and accepts_quantity(product) and (unit_price := sale_cost(product)) is not None:

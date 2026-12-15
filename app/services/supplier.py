@@ -4,6 +4,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from hashlib import sha256
+from math import inf
 from time import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -18,6 +19,10 @@ GGPAY_PRODUCT_ID = "6b152c43cae46527e0d696c8"
 AWAITING_SUPPLIER_FUNDS = "awaiting_supplier_funds"
 # Supplier outcomes after which the shop cancels the order and refunds the buyer.
 SUPPLIER_CANCELLED = {"cancelled", "canceled", "failed", "refunded"}
+
+
+def format_stock(count):
+    return "∞" if count == inf else str(count)
 
 
 def source_ref(product_id):
@@ -62,8 +67,13 @@ class SupplierProduct:
         number = format(Decimal(amount), ",f").translate(str.maketrans({",": ".", ".": ","}))
         return f"{number} đ" if self.currency == "VND" else f"{number} USD"
 
+    @property
+    def stock(self):
+        # Preserve explicit JSON null in the cache, use infinity only for comparisons.
+        return inf if self.available is None else self.available
+
     def stock_label(self):
-        return str(self.available) if self.available is not None else "Chưa rõ"
+        return format_stock(self.stock)
 
     def promotion_labels(self, *, language="vi"):
         t = translator(language)
@@ -159,11 +169,11 @@ def parse_products(data):
             amount = decimal_text(price["amount"])
             currency = price["currency"]
             stock = item["availability"]
-            available = count_value(stock.get("available"))
+            available = count_value(stock["available"])
             if (not product_id or not name or product_id in products or len(product_id) > 200
                     or currency not in {"VND", "USD"} or amount is None):
                 raise ValueError("invalid product")
-            if stock.get("available") is not None and available is None:
+            if stock["available"] is not None and available is None:
                 raise ValueError("invalid availability")
             group = item["productType"]
             group = group if group in GROUPS else "other"
@@ -262,7 +272,7 @@ def sale_cost(product, *, quantity=None):
         return None
     # The listing has no prices by duration for the separate Business Slot flow.
     if (rules.get("slotMonths") or product.product_id == "slot_chatgpt_business"
-            or (product.available or 0) < quantity or (product.group == "slot" and quantity != 1)):
+            or product.stock < quantity or (product.group == "slot" and quantity != 1)):
         return None
     amount = Decimal(product.amount) * quantity
     return int(amount) if 0 < amount <= 2**63 - 1 and amount == amount.to_integral_value() else None

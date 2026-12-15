@@ -57,6 +57,10 @@ Khách có thể dùng `/orders` để lấy lại mã. Quản trị viên có t
 py -3 -m app.main --sync-products
 ```
 
+Khi Canboso trả về `availability.available = null`, bot hiển thị **∞** và cho đặt hàng theo giá API. Shop vẫn có thể giới hạn số lượng bán. Tồn kho bằng 0 thì bot ẩn sản phẩm. Các gói slot yêu cầu email vẫn nhận một email cho mỗi đơn.
+
+Mục **Gemini** ưu tiên chín gói trong `app/bot/navigation.py` theo tên sản phẩm. Gói Google One 100GB hiện trong cả hai mục Gemini và Google One, dùng chung mã hàng và giới hạn bán.
+
 Canboso cung cấp danh mục, giá, tồn kho và điều kiện mua. Bot giữ bản đồng bộ gần nhất trong `data/canboso.sqlite3` khi API lỗi. Với gói hỗ trợ thanh toán VND, bot dùng giá Canboso, kiểm tra số dư nhập hàng và đặt hàng sau khi xác nhận thanh toán. [Swagger Canboso](https://canboso.com/api/swagger/)
 
 `app/assets/brand-icons.json` lưu bộ emoji Telegram cho logo trên nút. Bot gắn logo trực tiếp vào nút nếu có quyền dùng emoji tùy chỉnh và dùng biểu tượng nhận diện có sẵn khi cần. Hình nhận diện lấy từ trang của từng thương hiệu cùng các bộ icon công khai. [Telegram Bot API](https://core.telegram.org/bots/api#inlinekeyboardbutton) · [Simple Icons](https://github.com/simple-icons/simple-icons) · [Lobe Icons](https://github.com/lobehub/lobe-icons) · [Devicon](https://github.com/devicons/devicon)

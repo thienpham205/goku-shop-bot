@@ -137,6 +137,31 @@ class CatalogTests(TestCase):
         self.assertEqual(outcome.exception.retry_after, 180)
         self.assertNotIn("secret", str(outcome.exception))
 
+    @patch("app.services.supplier.build_opener")
+    @patch("app.services.supplier.fetch_products")
+    def test_null_stock_slot_fulfillment_rechecks_availability(self, fetch, opener):
+        raw = response(available=None)
+        item = raw["products"][0]
+        item["purchaseRequirements"] = {"customerEmail": True, "quantityFixed": 1}
+        products = parse_products(raw)
+        self.catalog.save(products)
+        fetch.return_value = self.catalog.load()[1]
+        self.assertEqual(fetch.return_value[0].stock_label(), "∞")
+        job = {"state": "paid", "attempts": 1, "cost": 50000, "product_id": "item-1",
+               "order_id": "TMS123456789ABC",
+               "purchase_data": '{"quantity":1,"customer_email":"buyer@example.test"}'}
+        call = opener.return_value.open
+        call.return_value = BytesIO(b'{"success":true,"order":{"orderCode":"SLOT123","status":"paid"}}')
+        self.assertEqual(fulfill_order("fixture", job).state, "supplier_pending")
+        self.assertEqual(json.loads(call.call_args.args[0].data)["customer_email"], "buyer@example.test")
+        item["availability"]["available"] = 0
+        fetch.return_value = parse_products(raw)
+        self.assertEqual(fulfill_order("fixture", job).state, "rejected")
+        call.assert_called_once()
+        del item["availability"]["available"]
+        with self.assertRaises(CatalogError):
+            parse_products(raw)
+
     def test_sync_failure_keeps_last_snapshot_and_valid_refresh_replaces_it(self):
         self.catalog.save(parse_products(response()))
         executor = Mock()

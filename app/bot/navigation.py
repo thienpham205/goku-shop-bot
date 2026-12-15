@@ -131,6 +131,40 @@ def product_brand(name):
     return match.lastgroup if match else "other"
 
 
+# The featured list only affects ordering and short button labels. Product details,
+# IDs, stock, prices and purchase rules always come from the current catalog.
+_GEMINI_FEATURED = (
+    ("Gemini API 50$ 1 tháng BHF", "🔥 Gemini API 50$ 1 tháng BHF"),
+    ("Gemini API 30$ 1 tháng BHF", "🔥 Gemini API 30$ 1 tháng BHF"),
+    ("CDK Slot Gemini Pro 5TB chính chủ 1 năm BHF", "CDK Pro 5TB chính chủ 1 năm BHF"),
+    ("Slot Gemini Pro (Có model bậc cao) 3 tháng BHF", "💗 Pro bậc cao 3 tháng BHF"),
+    ("Slot Gemini Pro (Có model bậc cao) 6 tháng BHF", "💗 Pro bậc cao 6 tháng BHF"),
+    ("Slot Gemini Pro+ 5TB Drive 12 tháng BH 24H", "💗 Pro+ 5TB Drive 12 tháng BH 24H"),
+    ("Slot Gemini Pro (Có model bậc cao) 1 tháng BHF", "💗 Pro bậc cao 1 tháng BHF"),
+    ("Slot add family Gemini Pro Full model 3 tháng BH 24H", "💗 Pro Family Full 3 tháng BH 24H"),
+    ("Google One 100GB 1 slot A 1 năm BHF", "Google One 100GB 1 slot A 1 năm BHF"),
+)
+_GEMINI_BUTTONS = {search_text(name): (rank, label) for rank, (name, label) in enumerate(_GEMINI_FEATURED)}
+
+
+def gemini_button(name):
+    # The supplier also spells "Full model" as "Fulll model".
+    key = search_text(name).replace("fulll model", "full model")
+    return _GEMINI_BUTTONS.get(key, (len(_GEMINI_BUTTONS), None))
+
+
+def listing_brands(name):
+    brand = product_brand(name)
+    if brand == "google_one" and gemini_button(name)[1]:
+        return brand, "gemini"
+    return (brand,)
+
+
+def listing_label(name, *, gemini=False):
+    short = gemini_button(name)[1] if gemini else None
+    return short or (name if len(name) <= 31 else name[:30].rstrip() + "…")
+
+
 def brand_sort_key(brand):
     if brand in FEATURED_BRANDS:
         return 0, FEATURED_BRANDS.index(brand)

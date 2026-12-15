@@ -177,7 +177,7 @@ class BankOrders:
             """, (product_id, price, stock_limit))
 
     def remaining(self, product, offer):
-        count = product.available or 0
+        count = product.stock
         if offer and offer["stock_limit"] is not None:
             reserved = self.db.execute("""
                 SELECT coalesce(sum(quantity), 0) FROM bank_orders WHERE product_id=?
