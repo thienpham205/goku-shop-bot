@@ -45,6 +45,7 @@ class Settings:
     brand_logos: bool = True
     notify_orders: bool = True
     notify_warranty: bool = True
+    notify_soldout: bool = True
 
     @classmethod
     def load(cls):
@@ -83,4 +84,5 @@ class Settings:
                    values.get("SEPAY_QR_ACCOUNT", "").strip(), values.get("SEPAY_QR_BANK", "").strip(),
                    values.get("SEPAY_QR_PREFIX", "").strip(), None if test else BinanceTopups.from_config(values),
                    welcome, values.get("CATALOG_BRAND_LOGOS", "1") == "1",
-                   values.get("NOTIFY_ORDERS", "1") == "1", values.get("NOTIFY_WARRANTY", "1") == "1")
+                   values.get("NOTIFY_ORDERS", "1") == "1", values.get("NOTIFY_WARRANTY", "1") == "1",
+                   values.get("NOTIFY_SOLDOUT", "1") == "1")

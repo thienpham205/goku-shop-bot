@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from app.bot.handlers import TelegramError
-from app.services.supplier import Fulfillment, SupplierCatalog, SupplierProduct
+from app.services.supplier import OWN_PREFIX, Fulfillment, SupplierCatalog, SupplierProduct, source_ref
 from tests import test_wallet
 
 
@@ -55,6 +55,60 @@ class ShopToolsTests(TestCase):
         self.assertEqual(self.orders.apply_cancellations(), 0)  # nothing is refunded twice
         self.assertEqual(self.orders.balance(200), 40_000)
         self.assertIn("Đã hoàn ví", self.api.sent("sendMessage")[-1]["text"])
+
+    def fund(self, amount, buyer=200):
+        deposit = self.orders.create_topup(buyer, amount)
+        self.orders.record_topup(deposit["code"], (f"fund-{deposit['code']}", amount, deposit["created"]))
+
+    def test_shop_price_is_charged_while_the_source_price_stays_the_cost(self):
+        self.orders.save_offer(self.product.product_id, 40_000, None, sale_price=55_000)
+        reference = source_ref(self.product.product_id)
+        self.bot.source_listing(200, "t", "all")
+        self.assertIn("Gói GPT | 55k", str(self.api.calls[-1]))
+        self.bot.source_detail(200, reference, message_id=12)
+        self.assertIn("55.000", self.api.sent("editMessageText")[-1]["text"])
+        self.fund(60_000)
+        self.click(f"wp:{reference}:40000:12", message_id=13)  # the source price no longer buys it
+        self.assertEqual(self.orders.balance(200), 60_000)
+        self.click(f"wp:{reference}:55000:12", message_id=13)
+        order = self.orders.history(200)[0]
+        self.assertEqual((order["amount"], order["cost"]), (55_000, 40_000))
+        self.assertEqual(self.orders.balance(200), 5_000)
+        self.orders.save_offer(self.product.product_id, 40_000, None)  # back to the source price
+        self.assertEqual(self.orders.price(self.product), 40_000)
+
+    def test_own_stock_sells_through_the_wallet_and_delivers_from_inventory(self):
+        self.store.upsert_product("netflix", "Netflix 1 tháng", 30_000)
+        self.store.add_stock("netflix", ["acc1|pw1", "acc2|pw2"])
+        own = OWN_PREFIX + "netflix"
+        _, stock = self.bot.source_stock()
+        self.assertIn((own, 2), [(product.product_id, count) for product, count in stock])
+        self.fund(70_000)
+        reference = source_ref(own)
+        self.click(f"wp:{reference}:30000:12", message_id=13)
+        order = self.orders.history(200)[0]
+        self.assertEqual((order["amount"], order["cost"], order["state"]), (30_000, 0, "paid"))
+        # A paid order holds its account before delivery, so it cannot be sold twice.
+        self.assertIn((own, 1), [(product.product_id, count) for product, count in self.bot.source_stock()[1]])
+        self.bot.process_bank_work()
+        delivered = self.orders.get(order["code"], 200)
+        self.assertEqual((delivered["state"], delivered["delivery"]), ("fulfilled", "acc1|pw1"))
+        self.assertEqual(self.store.product("netflix")["stock"], 1)
+        self.assertFalse([m for m in self.api.sent("sendMessage") if "Hết hàng" in m["text"]])
+        self.click(f"wp:{reference}:30000:14", message_id=15)
+        second = self.orders.history(200)[0]
+        self.store.db.execute("INSERT INTO orders (id, buyer, sku, name, price, created, item_id) "
+                              "VALUES ('sold-elsewhere', 1, 'netflix', 'x', 1, 0, 2)")
+        self.store.db.commit()
+        self.bot.process_bank_work()  # the last account went elsewhere: the buyer is refunded
+        self.assertEqual(self.orders.get(second["code"], 200)["state"], "refunded")
+        self.assertEqual(self.orders.balance(200), 40_000)
+        self.store.db.execute("DELETE FROM orders WHERE id='sold-elsewhere'")
+        self.store.db.commit()
+        self.click(f"wp:{reference}:30000:16", message_id=17)
+        self.bot.process_bank_work()
+        alert = [m for m in self.api.sent("sendMessage") if "Hết hàng" in m["text"]]
+        self.assertEqual([m["chat_id"] for m in alert], [100])  # the admin hears the stock ran out
 
     def test_blocked_customers_are_ignored_until_unblocked(self):
         self.store.set_blocked(200, True)

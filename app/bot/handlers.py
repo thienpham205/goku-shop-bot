@@ -22,11 +22,11 @@ from app.services.payments.binance import (
 from app.services.payments.sepay import SepayError
 from app.services.payments.sepay_orders import (
     MAX_TOPUP, QUOTE_SECONDS, STATES, TOPUP_STATES, VN_TIME,
-    SupplierFundsUnavailable, fetch_qr_image, qr_details, transfer_for,
+    SupplierFundsUnavailable, fetch_qr_image, qr_details, shop_price, transfer_for,
 )
 from app.services.supplier import (
-    GROUPS, CatalogError, SupplierProduct, accepts_quantity, fetch_balance, fetch_products,
-    format_stock, fulfill_order, purchase_fields, purchase_parameters, sale_cost, source_ref, valid_purchase_input,
+    GROUPS, OWN_PREFIX, CatalogError, Fulfillment, SupplierProduct, accepts_quantity, fetch_balance, fetch_products,
+    format_stock, fulfill_order, purchase_fields, purchase_parameters, source_ref, valid_purchase_input,
 )
 
 
@@ -508,7 +508,7 @@ class ShopBot:
 
     def catalog_groups(self, chat, message_id=None):
         local = self.store.products(limit=-1, in_stock=True)
-        if self.sync and not local:
+        if self.sync and (not local or self.bank_orders):
             self.source_catalog(chat, message_id)
             return
         category_ids = {product["category_id"] for product in local}
@@ -545,11 +545,16 @@ class ShopBot:
     def source_stock(self, snapshot=None):
         fetched, products = self.sync.catalog.load() if snapshot is None else snapshot
         offers = self.bank_orders.offers() if self.bank_orders else {}
+        if self.bank_orders:
+            # The shop's own stock sells the same way as the source catalog, priced in VND.
+            products = products + [SupplierProduct(OWN_PREFIX + row["sku"], row["name"], "account", str(row["price"]),
+                                                   "VND", row["stock"], "")
+                                   for row in self.store.products(limit=-1, in_stock=True)]
         available = []
         for product in products:
             count = product.stock
             offer = offers.get(product.product_id)
-            if count > 0 and offer:
+            if count > 0 and (offer or product.product_id.startswith(OWN_PREFIX)):
                 count = self.bank_orders.remaining(product, offer)
             if count >= product.purchase_requirements.get("quantityFixed", 1):
                 available.append((product, count))
@@ -585,7 +590,7 @@ class ShopBot:
         footer = []
         if products:
             footer.append([button(t("search"), "sourcefind"), button(t("by_type"), "sourcetypes")])
-        if self.store.products(limit=1, in_stock=True):
+        if not self.bank_orders and self.store.products(limit=1, in_stock=True):
             footer.append([button(t("local_stock"), "shop:0")])
         final_row = [button(t("menu"), "home")]
         if chat in self.settings.admin_ids:
@@ -634,6 +639,7 @@ class ShopBot:
         refresh = button(t("refresh_products") if refresh_icon else f"🔄 {t('refresh_products')}",
                          f"rs:{view}:0:0:{key}", icon=refresh_icon)
         footer_rows = [footer, [refresh]]
+        offers = self.bank_orders.offers() if self.bank_orders else {}
         rows = []
         for item, count in results:
             detail = f"si:{source_ref(item.product_id)}"
@@ -642,7 +648,11 @@ class ShopBot:
                 detail = f"{detail}:{return_path}"
             name = listing_label(item.name, gemini=view == "b" and key == "gemini")
             icon = self.brand_icons.get(product_brand(item.name))
-            rows.append([button(f"{name} | {item.compact_price()} | 📦 {format_stock(count)}", detail, icon=icon)])
+            offer = offers.get(item.product_id)
+            # The label shows the unit price, so a shop price replaces the source amount only when one is set.
+            custom = offer["sale_price"] if offer and shop_price(item, offer) is not None else None
+            label = replace(item, amount=str(custom)).compact_price() if custom else item.compact_price()
+            rows.append([button(f"{name} | {label} | 📦 {format_stock(count)}", detail, icon=icon)])
         multi_message = (len(rows) + sum(map(len, footer_rows)) > CATALOG_BUTTON_LIMIT
                          or sum(map(catalog_row_size, rows + footer_rows)) > CATALOG_MARKUP_BUDGET)
         if multi_message:
@@ -669,7 +679,7 @@ class ShopBot:
             self.show(chat, t("sold_out"), rows, message_id)
             return
         product, count = selected
-        price = sale_cost(product) if self.bank_orders else None
+        price = self.bank_orders.price(product) if self.bank_orders else None
         choose_quantity = price is not None and accepts_quantity(product)
         stock_text = format_stock(count)
         detail = (t("price_stock", price=vnd(price), stock=stock_text) if price is not None else
@@ -721,7 +731,7 @@ class ShopBot:
             self.send(chat, t("sold_out"))
             return
         product, count = selected
-        unit_price = sale_cost(product)
+        unit_price = self.bank_orders.price(product)
         if unit_price is None or not accepts_quantity(product):
             self.purchase_drafts.pop(chat, None)
             self.send(chat, t("purchase_input_changed"))
@@ -732,7 +742,7 @@ class ShopBot:
         if not 1 <= quantity <= count:
             self.prompt_purchase_quantity(chat, draft, count, invalid=True)
             return
-        total = sale_cost(product, quantity=quantity)
+        total = self.bank_orders.price(product, quantity)
         if total is None:
             self.send(chat, t("purchase_input_changed"))
             return
@@ -839,11 +849,11 @@ class ShopBot:
             self.send(chat, t("quantity_changed_stock", stock=format_stock(count)),
                       reply_markup=keyboard([button(t("change_quantity"), f"sq:{reference}")]))
             return
-        if quantity is None and accepts_quantity(product) and (unit_price := sale_cost(product)) is not None:
+        if quantity is None and accepts_quantity(product) and (unit_price := self.bank_orders.price(product)) is not None:
             draft = self.start_purchase_draft(chat, product, unit_price)
             self.prompt_purchase_quantity(chat, draft, count)
             return
-        current = sale_cost(product, quantity=quantity)
+        current = self.bank_orders.price(product, quantity)
         if current is None:
             self.send(chat, t("checkout_unquoted"))
             return
@@ -882,7 +892,7 @@ class ShopBot:
             return
         try:
             balance = None
-            if not settings.test:
+            if not settings.test and not product.product_id.startswith(OWN_PREFIX):
                 if monotonic() < self.balance_retry_after:
                     raise SupplierFundsUnavailable
                 balance = fetch_balance(settings.supplier_key)
@@ -1724,6 +1734,12 @@ class ShopBot:
                 if not self.settings.sepay or not self.settings.sepay.ready:
                     return False
                 work = self.executor.submit(transfer_for, self.settings.sepay, job)
+            elif job.get("product_id", "").startswith(OWN_PREFIX):
+                if not self.bank_orders.deliver_stock(job):
+                    self.bank_orders.finish(job, Fulfillment("rejected"))
+                elif self.settings.notify_soldout and not self.store.product(job["product_id"].removeprefix(OWN_PREFIX))["stock"]:
+                    self.notify_admins(f"📦 Hết hàng: {job['title']}\nNhập thêm tài khoản trong trang quản trị › Sản phẩm.")
+                return True
             else:
                 work = self.executor.submit(fulfill_order, self.settings.supplier_key, job, self.settings.test)
             self.bank_job = (job, work)

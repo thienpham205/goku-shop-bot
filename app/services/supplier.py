@@ -17,6 +17,8 @@ PRODUCTS_URL = "https://canboso.com/api/v2/telegram-buyer/products"
 GROUPS = {"account": "Tài khoản", "slot": "Suất đăng ký", "upgrade_account": "Nâng cấp", "other": "Khác"}
 GGPAY_PRODUCT_ID = "6b152c43cae46527e0d696c8"
 AWAITING_SUPPLIER_FUNDS = "awaiting_supplier_funds"
+# Product ids of the shop's own stock, sold next to the source catalog and delivered from inventory.
+OWN_PREFIX = "own:"
 # Supplier outcomes after which the shop cancels the order and refunds the buyer.
 SUPPLIER_CANCELLED = {"cancelled", "canceled", "failed", "refunded"}
 

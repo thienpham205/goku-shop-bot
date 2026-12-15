@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 
 from app.services.payments.binance import BINANCE_CHANNELS, USDT_UNIT
 from app.services.payments.sepay import TOPUP_CODE, SepayError
-from app.services.supplier import AWAITING_SUPPLIER_FUNDS, purchase_parameters, sale_cost, source_ref
+from app.services.supplier import AWAITING_SUPPLIER_FUNDS, OWN_PREFIX, purchase_parameters, sale_cost, source_ref
 
 # A QR or crypto quote is cancelled after this; later transfers are still matched for review.
 QUOTE_SECONDS = 5 * 60
@@ -42,6 +42,20 @@ CANCELLABLE_SQL = ",".join(f"'{state}'" for state in CANCELLABLE)
 
 class SupplierFundsUnavailable(Exception):
     pass
+
+
+def shop_price(product, offer, quantity=None):
+    """What the bot charges: the shop's price per unit when it set one, else the source price."""
+    price = sale_cost(product, quantity=quantity)
+    if price is None or not offer or not offer["sale_price"]:
+        return price
+    return offer["sale_price"] * (quantity or product.purchase_requirements.get("quantityFixed", 1))
+
+
+def source_cost(product, quantity=None):
+    """What handing the order over costs the shop: the source price, or nothing for its own stock."""
+    cost = sale_cost(product, quantity=quantity)
+    return 0 if cost is not None and product.product_id.startswith(OWN_PREFIX) else cost
 
 
 WALLET_LEDGER = """
@@ -144,6 +158,9 @@ class BankOrders:
             if "featured" not in offer_columns:
                 # 0 is not featured; otherwise the time it was featured, which orders the featured list.
                 self.db.execute("ALTER TABLE bank_offers ADD COLUMN featured INTEGER NOT NULL DEFAULT 0")
+            if "sale_price" not in offer_columns:
+                # NULL sells at the source price; 'price' only ever recorded the source price when saved.
+                self.db.execute("ALTER TABLE bank_offers ADD COLUMN sale_price INTEGER CHECK(sale_price > 0)")
             if "received_amount" not in order_columns:
                 self.db.execute("ALTER TABLE bank_orders ADD COLUMN received_amount INTEGER")
                 self.db.execute("""
@@ -180,15 +197,20 @@ class BankOrders:
     def offers(self):
         return {row["product_id"]: row for row in self.db.execute("SELECT * FROM bank_offers")}
 
-    def save_offer(self, product_id, price, stock_limit, featured=None):
+    def save_offer(self, product_id, price, stock_limit, featured=None, sale_price=None):
         now = int(time())
         with self.db:
             self.db.execute("""
-                INSERT INTO bank_offers(product_id, price, stock_limit, featured) VALUES (?, ?, ?, ?)
+                INSERT INTO bank_offers(product_id, price, stock_limit, featured, sale_price) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(product_id) DO UPDATE SET price=excluded.price, stock_limit=excluded.stock_limit,
+                    sale_price=excluded.sale_price,
                     featured=CASE WHEN ? IS NULL THEN bank_offers.featured WHEN ? = 0 THEN 0
                                   WHEN bank_offers.featured > 0 THEN bank_offers.featured ELSE ? END
-            """, (product_id, price, stock_limit, now if featured else 0, featured, int(bool(featured)), now))
+            """, (product_id, price, stock_limit, now if featured else 0, sale_price,
+                  featured, int(bool(featured)), now))
+
+    def price(self, product, quantity=None):
+        return shop_price(product, self.offer(product.product_id), quantity)
 
     def featured(self):
         return [row[0] for row in self.db.execute(
@@ -224,14 +246,21 @@ class BankOrders:
             self.db.execute("UPDATE bank_orders SET cancel_requested=0 WHERE cancel_requested=1")
         return len(rows)
 
+    def reserved(self, product_id, states):
+        marks = ",".join("?" * len(states))
+        return self.db.execute(f"""
+            SELECT coalesce(sum(quantity), 0) FROM bank_orders WHERE product_id=?
+            AND (state IN ({marks}) OR (state='pending' AND created>?))
+        """, (product_id, *states, int(time()) - QUOTE_SECONDS)).fetchone()[0]
+
     def remaining(self, product, offer):
         count = product.stock
+        if product.product_id.startswith(OWN_PREFIX):
+            # Own accounts leave the inventory only on delivery, so paid and quoted orders still hold theirs.
+            count = max(0, count - self.reserved(product.product_id, ("paid", "sending")))
         if offer and offer["stock_limit"] is not None:
-            reserved = self.db.execute("""
-                SELECT coalesce(sum(quantity), 0) FROM bank_orders WHERE product_id=?
-                AND (state IN ('paid','sending','supplier_pending','awaiting_supplier_funds','fulfilled','review')
-                     OR (state='pending' AND created>?))
-            """, (product.product_id, int(time()) - QUOTE_SECONDS)).fetchone()[0]
+            reserved = self.reserved(product.product_id, ("paid", "sending", "supplier_pending",
+                                                          AWAITING_SUPPLIER_FUNDS, "fulfilled", "review"))
             count = min(count, max(0, offer["stock_limit"] - reserved))
         return count
 
@@ -250,7 +279,7 @@ class BankOrders:
     def create(self, buyer, product, *, expected_price=None, checkout_message=None, inputs=None, quantity=None,
                supplier_balance=None):
         now = int(time())
-        cost = sale_cost(product, quantity=quantity)
+        cost = source_cost(product, quantity=quantity)
         params = purchase_parameters(product, inputs or {}, quantity=quantity)
         reference = source_ref(product.product_id)
         with self.transaction():
@@ -258,14 +287,15 @@ class BankOrders:
             if chosen:
                 return chosen
             offer = self.offer(product.product_id)
-            if params is None or (expected_price is not None and cost != expected_price):
+            amount = shop_price(product, offer, quantity)
+            if params is None or amount is None or (expected_price is not None and amount != expected_price):
                 return None
             details = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             existing = self.db.execute("""
                 SELECT * FROM bank_orders WHERE buyer=? AND product_id=? AND state='pending' AND created>?
                 AND amount=? AND purchase_data=?
                 ORDER BY created DESC LIMIT 1
-            """, (buyer, product.product_id, now - QUOTE_SECONDS, cost, details)).fetchone()
+            """, (buyer, product.product_id, now - QUOTE_SECONDS, amount, details)).fetchone()
             if existing:
                 self.link_checkout(buyer, checkout_message, reference, existing["code"])
                 return existing
@@ -276,12 +306,13 @@ class BankOrders:
             """, (buyer, now - QUOTE_SECONDS)).fetchone()[0]
             if pending >= 5:
                 return None
-            self.require_supplier_funds(supplier_balance, cost, now)
+            if cost:
+                self.require_supplier_funds(supplier_balance, cost, now)
             code = "TMS" + token_hex(6).upper()
             self.db.execute("""
                 INSERT INTO bank_orders (code, buyer, product_id, title, amount, cost, created, quantity, purchase_data)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (code, buyer, product.product_id, product.name, cost, cost, now, params["quantity"], details))
+            """, (code, buyer, product.product_id, product.name, amount, cost, now, params["quantity"], details))
             self.link_checkout(buyer, checkout_message, reference, code)
             return self.get(code, buyer)
 
@@ -418,7 +449,7 @@ class BankOrders:
     def create_wallet_order(self, buyer, product, price, checkout_message, *, inputs=None, quantity=None,
                             supplier_balance=None):
         now = int(time())
-        cost = sale_cost(product, quantity=quantity)
+        cost = source_cost(product, quantity=quantity)
         params = purchase_parameters(product, inputs or {}, quantity=quantity)
         reference = source_ref(product.product_id)
         with self.transaction():
@@ -426,13 +457,14 @@ class BankOrders:
             if existing:
                 return ("existing", existing)
             offer = self.offer(product.product_id)
-            if params is None or price != cost:
+            if params is None or cost is None or price != shop_price(product, offer, quantity):
                 return ("price", None)
             if self.remaining(product, offer) < params["quantity"]:
                 return ("stock", None)
             if self.balance(buyer) < price:
                 return ("balance", None)
-            self.require_supplier_funds(supplier_balance, cost, now)
+            if cost:
+                self.require_supplier_funds(supplier_balance, cost, now)
             code = "TMS" + token_hex(6).upper()
             details = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             self.db.execute("""
@@ -572,6 +604,28 @@ class BankOrders:
                 self.db.execute("""
                     INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'refund',?,?,?)
                 """, (refund["buyer"],job["code"],refund["amount"],int(time())))
+
+    def deliver_stock(self, job):
+        """Hand the shop's own accounts to an order in 'sending'; False when too few are left."""
+        sku = job["product_id"].removeprefix(OWN_PREFIX)
+        with self.transaction():
+            items = self.db.execute("""
+                SELECT i.id, i.content FROM inventory AS i LEFT JOIN orders AS o ON o.item_id=i.id
+                WHERE i.sku=? AND o.id IS NULL ORDER BY i.id LIMIT ?
+            """, (sku, job["quantity"])).fetchall()
+            if len(items) < job["quantity"]:
+                return False
+            changed = self.db.execute("""
+                UPDATE bank_orders SET state='fulfilled', delivery=?, checked_after=0
+                WHERE code=? AND state='sending' AND attempts=?
+            """, ("\n".join(item["content"] for item in items), job["code"], job["attempts"])).rowcount
+            if changed:
+                # The inventory counts an account as sold once an order row holds it.
+                self.db.executemany("""
+                    INSERT INTO orders (id, buyer, sku, name, price, created, item_id) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, [(f"{job['code']}-{index}", job["buyer"], sku, job["title"], job["amount"] // job["quantity"],
+                       int(time()), item["id"]) for index, item in enumerate(items, 1)])
+        return True
 
     def topup_notice(self):
         return self.db.execute("""

@@ -61,7 +61,7 @@ Khi nguồn hàng trả về `availability.available = null`, bot hiển thị *
 
 Mục **Gemini** ưu tiên chín gói trong `app/bot/navigation.py` theo tên sản phẩm. Gói Google One 100GB hiện trong cả hai mục Gemini và Google One, dùng chung mã hàng và giới hạn bán.
 
-API nguồn hàng cung cấp danh mục, giá, tồn kho và điều kiện mua. Bot giữ bản đồng bộ gần nhất trong tệp SQLite danh mục cạnh cơ sở dữ liệu cửa hàng khi API lỗi. Với gói hỗ trợ thanh toán VND, bot dùng giá nguồn hàng, kiểm tra số dư nhập hàng và đặt hàng sau khi xác nhận thanh toán.
+API nguồn hàng cung cấp danh mục, giá, tồn kho và điều kiện mua. Bot giữ bản đồng bộ gần nhất trong tệp SQLite danh mục cạnh cơ sở dữ liệu cửa hàng khi API lỗi. Với gói hỗ trợ thanh toán VND, bot bán theo giá bot shop đặt trong trang quản trị (mặc định là giá nguồn hàng), kiểm tra số dư nhập hàng và đặt hàng ở nguồn theo giá nguồn sau khi xác nhận thanh toán. Hàng tự nhập (sản phẩm và tài khoản thêm từ trang quản trị) hiện chung danh mục, bán qua chuyển khoản hoặc ví và tự giao lần lượt từng tài khoản trong kho; khi kho hết sau một đơn, bot báo quản trị viên nếu bật `NOTIFY_SOLDOUT`.
 
 `app/assets/brand-icons.json` lưu bộ emoji Telegram cho logo trên nút. Bot gắn logo trực tiếp vào nút nếu có quyền dùng emoji tùy chỉnh và dùng biểu tượng nhận diện có sẵn khi cần. Hình nhận diện lấy từ trang của từng thương hiệu cùng các bộ icon công khai. [Telegram Bot API](https://core.telegram.org/bots/api#inlinekeyboardbutton) · [Simple Icons](https://github.com/simple-icons/simple-icons) · [Lobe Icons](https://github.com/lobehub/lobe-icons) · [Devicon](https://github.com/devicons/devicon)
 
@@ -75,7 +75,7 @@ py -3 -m unittest discover -v
 
 Bộ kiểm thử dùng SQLite thật cùng phản hồi giả lập của Telegram và nguồn hàng. Để thử thanh toán trên máy chủ thử nghiệm của Telegram, cần bot và tài khoản trên môi trường test của Telegram, sau đó đặt `TELEGRAM_TEST=1`. Cơ sở dữ liệu đơn hàng test được lưu riêng. [Môi trường thử nghiệm của Telegram](https://core.telegram.org/bots/features#dedicated-test-environment)
 
-Telegram quy định dùng Stars cho hàng số bán qua bot. Giá bán và hóa đơn của kho cửa hàng dùng Stars. Danh mục nguồn hàng hiển thị giá do nguồn cung cấp theo VND hoặc USD. [Tài liệu thanh toán hàng số của Telegram](https://core.telegram.org/bots/payments-stars)
+Telegram quy định dùng Stars cho hàng số bán qua bot. Khi chưa bán qua chuyển khoản, giá bán và hóa đơn của kho cửa hàng dùng Stars; khi đã bật SePay, kho cửa hàng tính giá bằng VND như danh mục nguồn hàng. Danh mục nguồn hàng hiển thị giá do nguồn cung cấp theo VND hoặc USD. [Tài liệu thanh toán hàng số của Telegram](https://core.telegram.org/bots/payments-stars)
 
 ## Đối soát SePay trên Telegram
 
