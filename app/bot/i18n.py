@@ -200,6 +200,7 @@ MESSAGES = {
     "delivery_file": ("✅ {name}\nĐơn <code>{order}</code>\nThông tin giao hàng nằm trong tệp đính kèm.",
                       "✅ {name}\nOrder <code>{order}</code>\nYour delivery details are in the attached file."),
     "copy": ("Sao chép", "Copy"),
+    "usage_guide": ("📘 Hướng dẫn sử dụng", "📘 How to use"),
     "contact_support": ("Gửi mã đơn và mô tả vấn đề cho @{user}.", "Send your order number and a description of the issue to @{user}."),
     "warranty_help": ("Mở /orders để xem mã đơn và thông tin giao hàng.",
                       "Use /orders to find your order number and delivery details."),

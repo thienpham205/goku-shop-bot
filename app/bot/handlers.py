@@ -13,7 +13,8 @@ from uuid import uuid4
 
 from app.bot.i18n import EN_ORDER_STATES, EN_TOPUP_STATES, LANGUAGES, MESSAGES, translator
 from app.bot.navigation import (
-    BRAND_MARKERS, BRANDS, brand_sort_key, gemini_button, listing_brands, listing_label, product_brand, search_text,
+    BRAND_KEYS, BRAND_MARKERS, BRANDS, brand_sort_key, gemini_button, listing_brands, listing_label, product_brand,
+    search_text,
 )
 from app.config import APP_DIR
 from app.services.payments.binance import (
@@ -317,6 +318,7 @@ class ShopBot:
         self.username = username
         self.sync = sync
         self.brand_icons = brand_icons or {}
+        self.own_brands = {}  # own product id -> brand key the shop chose, refreshed by source_stock
         self.menu_icons = menu_icons or {}
         self.catalog_deliveries = {}
         self.catalog_refreshes = {}
@@ -547,9 +549,11 @@ class ShopBot:
         offers = self.bank_orders.offers() if self.bank_orders else {}
         if self.bank_orders:
             # The shop's own stock sells the same way as the source catalog, priced in VND.
+            own = self.store.products(limit=-1, in_stock=True)
             products = products + [SupplierProduct(OWN_PREFIX + row["sku"], row["name"], "account", str(row["price"]),
-                                                   "VND", row["stock"], "")
-                                   for row in self.store.products(limit=-1, in_stock=True)]
+                                                   "VND", row["stock"], row["description"]) for row in own]
+            self.own_brands = {OWN_PREFIX + row["sku"]: BRAND_KEYS[row["category"]]
+                               for row in own if row["category"] in BRAND_KEYS}
         available = []
         for product in products:
             count = product.stock
@@ -559,6 +563,11 @@ class ShopBot:
             if count >= product.purchase_requirements.get("quantityFixed", 1):
                 available.append((product, count))
         return fetched, available
+
+    def item_brands(self, item):
+        """Brand keys a product is listed under: the shop's chosen category, else guessed from the name."""
+        brand = self.own_brands.get(item.product_id)
+        return (brand,) if brand else listing_brands(item.name)
 
     def source_catalog(self, chat, message_id=None, *, by_type=False):
         if self.sync is None:
@@ -575,7 +584,7 @@ class ShopBot:
             rows.append([button(t("by_brand"), "source")])
             self.show(chat, f"<b>{t('product_types')}</b>", rows, message_id, parse_mode="HTML")
             return
-        brands = sorted({brand for product in products for brand in listing_brands(product.name)}, key=brand_sort_key)
+        brands = sorted({brand for product in products for brand in self.item_brands(product)}, key=brand_sort_key)
         brand_buttons = []
         for key in brands:
             title = t("group_other") if key == "other" else BRANDS[key]
@@ -584,9 +593,6 @@ class ShopBot:
                 title = f"{BRAND_MARKERS.get(key, '🔹')} {title}"
             brand_buttons.append(button(title, f"b:{key}", icon=icon))
         rows = [brand_buttons[index:index + 3] for index in range(0, len(brand_buttons), 3)]
-        featured = set(self.bank_orders.featured()) if self.bank_orders else set()
-        if any(product.product_id in featured for product in products):
-            rows.insert(0, [button(t("featured"), "sl:f:0:0:all")])
         footer = []
         if products:
             footer.append([button(t("search"), "sourcefind"), button(t("by_type"), "sourcetypes")])
@@ -596,12 +602,32 @@ class ShopBot:
         if chat in self.settings.admin_ids:
             final_row.append(button(t("sync"), "sync"))
         footer.append(final_row)
+        # Featured products sit under the brands, one button each.
+        featured = self.featured_stock(stock)
+        offers = self.bank_orders.offers() if featured else {}
+        # A catalog split over several messages cannot be edited in place, so the detail then opens a new one.
+        back = ":source" if sum(map(len, rows + footer)) + len(featured) <= CATALOG_BUTTON_LIMIT else ""
+        rows += [[self.product_button(item, count, offers.get(item.product_id), f"si:{source_ref(item.product_id)}{back}")]
+                 for item, count in featured]
         if fetched is None:
             text = t("catalog_empty")
         else:
             updated = datetime.fromtimestamp(fetched, timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
             text = t("catalog_summary", count=len(products), brands=len(brands), updated=updated)
         self.deliver_catalog(chat, text, rows, footer, message_id, split_on_size=False)
+
+    def featured_stock(self, stock):
+        """The featured entries of the stock, in the order the shop set."""
+        position = {product_id: index for index, product_id in enumerate(self.bank_orders.featured())} if self.bank_orders else {}
+        return sorted((entry for entry in stock if entry[0].product_id in position), key=lambda entry: position[entry[0].product_id])
+
+    def product_button(self, item, count, offer, callback, *, gemini=False):
+        """A product in a catalog list: its name, the unit price the buyer pays and the stock left."""
+        # A shop price replaces the source amount only when one is set, so multi-unit packs keep their unit price.
+        custom = offer["sale_price"] if offer and shop_price(item, offer) is not None else None
+        label = replace(item, amount=str(custom)).compact_price() if custom else item.compact_price()
+        return button(f"{listing_label(item.name, gemini=gemini)} | {label} | 📦 {format_stock(count)}", callback,
+                      icon=self.brand_icons.get(self.item_brands(item)[0]))
 
     def source_listing(self, chat, view, key, message_id=None, *, refresh_offset=None, refresh_failed=False):
         if self.sync is None:
@@ -611,7 +637,7 @@ class ShopBot:
             self.catalog_deliveries.pop(chat, None)
         _, stock = self.source_stock()
         if view == "b":
-            results = [entry for entry in stock if key in listing_brands(entry[0].name)]
+            results = [entry for entry in stock if key in self.item_brands(entry[0])]
             if key == "gemini":
                 results.sort(key=lambda entry: gemini_button(entry[0].name)[0])
             heading, back = (t("group_other") if key == "other" else BRANDS[key]), "source"
@@ -620,15 +646,13 @@ class ShopBot:
             heading = t("all_products" if key == "all" else f"group_{key}")
             back = "source" if key == "all" else "sourcetypes"
         elif view == "f":
-            position = {product_id: index for index, product_id in enumerate(self.bank_orders.featured())}
-            results = sorted((entry for entry in stock if entry[0].product_id in position),
-                             key=lambda entry: position[entry[0].product_id])
+            results = self.featured_stock(stock)
             heading, back = t("featured"), "source"
         else:
             terms = key.split()
             results = []
             for item, count in stock:
-                haystack = search_text(f"{item.name} {BRANDS[product_brand(item.name)]}")
+                haystack = search_text(f"{item.name} {BRANDS[self.item_brands(item)[0]]}")
                 if all(term in haystack for term in terms):
                     results.append((item, count))
             heading, back = t("search_results", query=key), "source"
@@ -646,13 +670,8 @@ class ShopBot:
             return_path = f"sl:{view}:0:0:{key}"
             if len(f"{detail}:{return_path}") <= 64:
                 detail = f"{detail}:{return_path}"
-            name = listing_label(item.name, gemini=view == "b" and key == "gemini")
-            icon = self.brand_icons.get(product_brand(item.name))
-            offer = offers.get(item.product_id)
-            # The label shows the unit price, so a shop price replaces the source amount only when one is set.
-            custom = offer["sale_price"] if offer and shop_price(item, offer) is not None else None
-            label = replace(item, amount=str(custom)).compact_price() if custom else item.compact_price()
-            rows.append([button(f"{name} | {label} | 📦 {format_stock(count)}", detail, icon=icon)])
+            rows.append([self.product_button(item, count, offers.get(item.product_id), detail,
+                                             gemini=view == "b" and key == "gemini")])
         multi_message = (len(rows) + sum(map(len, footer_rows)) > CATALOG_BUTTON_LIMIT
                          or sum(map(catalog_row_size, rows + footer_rows)) > CATALOG_MARKUP_BUDGET)
         if multi_message:
@@ -1134,6 +1153,9 @@ class ShopBot:
             return
         if order["state"] == "fulfilled" and order["delivery"]:
             self.delivery(chat, {"name":order["title"],"order_id":order["code"],"content":order["delivery"]})
+            own = order["product_id"].startswith(OWN_PREFIX) and self.store.product(order["product_id"].removeprefix(OWN_PREFIX))
+            if own and own["guide"]:
+                self.send(chat, f"<b>{t('usage_guide')}</b>\n{escape(own['guide'])}", parse_mode="HTML")
             return
         status = (EN_ORDER_STATES if language == "en" else STATES).get(order["state"], order["state"])
         if order["state"] == "pending" and order["created"] + QUOTE_SECONDS <= int(time()):

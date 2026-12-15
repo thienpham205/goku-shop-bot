@@ -80,9 +80,13 @@ class ShopToolsTests(TestCase):
     def test_own_stock_sells_through_the_wallet_and_delivers_from_inventory(self):
         self.store.upsert_product("netflix", "Netflix 1 tháng", 30_000)
         self.store.add_stock("netflix", ["acc1|pw1", "acc2|pw2"])
+        self.store.set_details("netflix", "Canva", "Dùng riêng 1 thiết bị", "Đăng nhập <b>web</b> rồi đổi mật khẩu")
         own = OWN_PREFIX + "netflix"
         _, stock = self.bot.source_stock()
         self.assertIn((own, 2), [(product.product_id, count) for product, count in stock])
+        product = next(product for product, _ in stock if product.product_id == own)
+        # The chosen category wins over the brand guessed from the name.
+        self.assertEqual((self.bot.item_brands(product), product.description), (("canva",), "Dùng riêng 1 thiết bị"))
         self.fund(70_000)
         reference = source_ref(own)
         self.click(f"wp:{reference}:30000:12", message_id=13)
@@ -94,6 +98,10 @@ class ShopToolsTests(TestCase):
         delivered = self.orders.get(order["code"], 200)
         self.assertEqual((delivered["state"], delivered["delivery"]), ("fulfilled", "acc1|pw1"))
         self.assertEqual(self.store.product("netflix")["stock"], 1)
+        self.bot.process_bank_work()  # the buyer hears about the delivery on the next pass
+        guide = [m for m in self.api.sent("sendMessage") if "Hướng dẫn sử dụng" in m["text"]]
+        self.assertEqual([(m["chat_id"], m["text"].split("\n")[1]) for m in guide],
+                         [(200, "Đăng nhập &lt;b&gt;web&lt;/b&gt; rồi đổi mật khẩu")])
         self.assertFalse([m for m in self.api.sent("sendMessage") if "Hết hàng" in m["text"]])
         self.click(f"wp:{reference}:30000:14", message_id=15)
         second = self.orders.history(200)[0]
@@ -195,14 +203,18 @@ class ShopToolsTests(TestCase):
             pass
         self.assertEqual(len(api.sent("sendMessage")), 1)
 
-    def test_featured_products_lead_the_catalog(self):
+    def test_featured_products_sit_under_the_brands(self):
         self.orders.save_offer(self.product.product_id, 40_000, None, featured=True)
         self.orders.save_offer(self.product.product_id, 40_000, 2)  # editing the limit keeps it featured
         self.assertEqual(self.orders.featured(), [self.product.product_id])
         self.bot.source_catalog(200)
         rows = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
-        self.assertEqual(rows[0][0]["callback_data"], "sl:f:0:0:all")
-        self.click("sl:f:0:0:all")
+        reference = source_ref(self.product.product_id)
+        brands = next(index for index, row in enumerate(rows) if row[0]["callback_data"].startswith("b:"))
+        featured = next(index for index, row in enumerate(rows) if row[0]["callback_data"] == f"si:{reference}:source")
+        self.assertLess(brands, featured)
+        self.assertEqual(rows[featured][0]["text"], "Gói GPT | 40k | 📦 2")
+        self.click(f"si:{reference}:source")
         self.assertIn("Gói GPT", str(self.api.calls[-1]))
         self.orders.save_offer(self.product.product_id, 40_000, 2, featured=False)
         self.assertEqual(self.orders.featured(), [])

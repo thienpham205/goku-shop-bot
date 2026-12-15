@@ -104,6 +104,9 @@ class ShopStore:
             columns = {column["name"] for column in self.db.execute("PRAGMA table_info(products)")}
             if "category_id" not in columns:
                 self.db.execute("ALTER TABLE products ADD COLUMN category_id INTEGER REFERENCES categories(id)")
+            for column in ("description", "guide"):
+                if column not in columns:
+                    self.db.execute(f"ALTER TABLE products ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def transaction(self):
@@ -137,17 +140,25 @@ class ShopStore:
                 WHERE display_name<>excluded.display_name OR username<>excluded.username
             """, (user["id"], name, username))
 
+    def category_id(self, category):
+        if not category:
+            return None
+        self.db.execute("INSERT INTO categories (name) VALUES (?) ON CONFLICT(name) DO NOTHING", (category,))
+        return self.db.execute("SELECT id FROM categories WHERE name=?", (category,)).fetchone()["id"]
+
     def upsert_product(self, sku, name, price, category=None):
         with self.transaction():
-            category_id = None
-            if category:
-                self.db.execute("INSERT INTO categories (name) VALUES (?) ON CONFLICT(name) DO NOTHING", (category,))
-                category_id = self.db.execute("SELECT id FROM categories WHERE name=?", (category,)).fetchone()["id"]
             self.db.execute("""
                 INSERT INTO products (sku, name, price, category_id) VALUES (?, ?, ?, ?)
                 ON CONFLICT(sku) DO UPDATE SET name=excluded.name, price=excluded.price, active=1,
                     category_id=coalesce(excluded.category_id, products.category_id)
-            """, (sku, name, price, category_id))
+            """, (sku, name, price, self.category_id(category)))
+
+    def set_details(self, sku, category, description, guide):
+        """Set a product's category (empty clears it), description and usage guide."""
+        with self.transaction():
+            self.db.execute("UPDATE products SET category_id=?, description=?, guide=? WHERE sku=?",
+                            (self.category_id(category), description, guide, sku))
 
     def categories(self):
         return self.db.execute("""
@@ -173,12 +184,12 @@ class ShopStore:
     def products(self, sku=None, *, include_hidden=False, category_id=None, offset=0, limit=9, in_stock=False):
         return self.db.execute("""
             WITH listing AS (
-            SELECT p.*, (
+            SELECT p.*, c.name AS category, (
                 SELECT count(*) FROM inventory AS i LEFT JOIN orders AS o
                   ON o.item_id=i.id AND (o.hold_until IS NULL OR o.hold_until>?)
                 WHERE i.sku=p.sku AND o.id IS NULL
             ) AS stock
-            FROM products AS p WHERE (? OR p.active=1) AND (? IS NULL OR p.sku=?)
+            FROM products AS p LEFT JOIN categories AS c ON c.id=p.category_id WHERE (? OR p.active=1) AND (? IS NULL OR p.sku=?)
               AND (? IS NULL OR p.category_id=?)
             )
             SELECT * FROM listing WHERE NOT ? OR stock>0

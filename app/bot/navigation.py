@@ -106,6 +106,7 @@ BRANDS = {search_text(label).replace(" ", "_"): label for label in BRAND_NAMES}
 BRAND_PATTERN = re.compile("|".join(fr"(?P<{key}>\b(?:{BRAND_NAMES[label]})\b)" for key, label in BRANDS.items()))
 FEATURED_BRANDS = ("chatgpt", "gemini", "canva", "capcut", "netflix", "youtube")
 BRANDS["other"] = "Khác"
+BRAND_KEYS = {label: key for key, label in BRANDS.items()}
 
 BRAND_MARKERS = {
     "chatgpt": "✳️", "gemini": "✦", "antigravity": "🌈", "canva": "🎨", "capcut": "✂️", "netflix": "🎬", "youtube": "▶️",
