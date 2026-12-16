@@ -10,7 +10,9 @@ from urllib.request import Request, urlopen
 
 from app.services.payments.binance import BINANCE_CHANNELS, USDT_UNIT
 from app.services.payments.sepay import TOPUP_CODE, SepayError
-from app.services.supplier import AWAITING_SUPPLIER_FUNDS, OWN_PREFIX, purchase_parameters, sale_cost, source_ref
+from app.services.supplier import (
+    AWAITING_SUPPLIER_FUNDS, MARKET_PREFIX, OWN_PREFIX, purchase_parameters, sale_cost, source_ref,
+)
 
 # A QR or crypto quote is cancelled after this; later transfers are still matched for review.
 QUOTE_SECONDS = 5 * 60
@@ -255,8 +257,8 @@ class BankOrders:
 
     def remaining(self, product, offer):
         count = product.stock
-        if product.product_id.startswith(OWN_PREFIX):
-            # Own accounts leave the inventory only on delivery, so paid and quoted orders still hold theirs.
+        if product.product_id.startswith((OWN_PREFIX, MARKET_PREFIX)):
+            # Own and market accounts leave the inventory only on delivery, so paid orders still hold theirs.
             count = max(0, count - self.reserved(product.product_id, ("paid", "sending")))
         if offer and offer["stock_limit"] is not None:
             reserved = self.reserved(product.product_id, ("paid", "sending", "supplier_pending",

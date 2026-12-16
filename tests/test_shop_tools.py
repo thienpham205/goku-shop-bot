@@ -1,9 +1,12 @@
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from app.bot.handlers import TelegramError
-from app.services.supplier import OWN_PREFIX, Fulfillment, SupplierCatalog, SupplierProduct, source_ref
+from app.services.market import Market
+from app.services.shop import ShopStore
+from app.services.supplier import MARKET_PREFIX, OWN_PREFIX, Fulfillment, SupplierCatalog, SupplierProduct, source_ref
 from tests import test_wallet
 
 
@@ -117,6 +120,75 @@ class ShopToolsTests(TestCase):
         self.bot.process_bank_work()
         alert = [m for m in self.api.sent("sendMessage") if "Hết hàng" in m["text"]]
         self.assertEqual([m["chat_id"] for m in alert], [100])  # the admin hears the stock ran out
+
+    def test_market_resale_delivers_from_the_seller_and_moves_market_money(self):
+        root = Path(self.directory.name)
+        seller = ShopStore(root / "seller.sqlite3")
+        self.addCleanup(seller.close)
+        seller.upsert_product("nf", "Netflix 1 tháng", 50_000)
+        seller.set_details("nf", "Netflix", "Dùng riêng", "")
+        seller.add_stock("nf", ["a1|p", "a2|p"])
+        market = Market(root / "market.sqlite3")
+        self.addCleanup(market.close)
+        market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("nf"), 30_000, 35_000)
+        listing = market.listings()[0]
+        market.resell(listing["id"], "me", "ExampleBot")
+        product_id = MARKET_PREFIX + str(listing["id"])
+        self.orders.save_offer(product_id, 30_000, None, sale_price=40_000)
+        self.bot.market = market
+        self.bot.settings = replace(self.bot.settings, market_account="me")
+        _, stock = self.bot.source_stock()
+        product, count = next(entry for entry in stock if entry[0].product_id == product_id)
+        self.assertEqual((count, product.description, self.bot.item_brands(product)), (2, "Dùng riêng", ("netflix",)))
+        self.orders.save_offer(product_id, 30_000, None, sale_price=34_000)  # under the seller's minimum
+        self.assertNotIn(product_id, [entry[0].product_id for entry in self.bot.source_stock()[1]])
+        self.orders.save_offer(product_id, 30_000, None, sale_price=40_000)
+        reference = source_ref(product_id)
+        self.fund(100_000)
+        self.click(f"wp:{reference}:40000:12", message_id=13)
+        self.assertIn("tạm dừng nhận thanh toán", self.api.sent("sendMessage")[-1]["text"])  # the market wallet is empty
+        self.assertEqual(self.orders.balance(200), 100_000)
+        market.adjust("me", 50_000, "Nạp tiền mặt")
+        self.click(f"wp:{reference}:40000:12", message_id=13)
+        order = self.orders.history(200)[0]
+        self.assertEqual((order["amount"], order["cost"]), (40_000, 30_000))
+        self.bot.process_bank_work()
+        self.assertEqual(self.orders.get(order["code"], 200)["delivery"], "a1|p")
+        self.assertEqual((market.balance("me"), market.balance("seller"), seller.product("nf")["stock"]), (20_000, 30_000, 1))
+        job = {"code": order["code"], "quantity": 1, "product_id": product_id}
+        self.assertEqual(market.deliver("me", job), "a1|p")  # a repeated delivery hands over the same account, once
+        self.assertEqual(market.balance("me"), 20_000)
+        market.adjust("me", 30_000, "Nạp thêm")
+        self.click(f"wp:{reference}:40000:14", message_id=15)
+        second = self.orders.history(200)[0]
+        seller.db.execute("INSERT INTO orders (id, buyer, sku, name, price, created, item_id) VALUES ('x', 1, 'nf', 'x', 1, 0, 2)")
+        seller.db.commit()
+        self.bot.process_bank_work()  # the seller sold its last account elsewhere: everyone gets their money back
+        self.assertEqual(self.orders.get(second["code"], 200)["state"], "refunded")
+        self.assertEqual((market.balance("me"), market.balance("seller"), self.orders.balance(200)), (50_000, 30_000, 60_000))
+        with self.assertRaises(ValueError):
+            market.adjust("seller", -40_000, "Rút quá số dư")
+
+    def test_market_deposits_wait_for_the_operator(self):
+        market = Market(Path(self.directory.name) / "market.sqlite3")
+        self.addCleanup(market.close)
+        txid = "0x" + "ab" * 32
+        with self.assertRaises(ValueError):  # nowhere to send USDT yet
+            market.request_deposit("me", "bep20", txid, 10_000_000)
+        market.configure_deposits("0x" + "12" * 20, "", 25_000)
+        with self.assertRaises(ValueError):
+            market.request_deposit("me", "binance_pay", "12345678", 10_000_000)
+        first = market.request_deposit("me", "bep20", txid, 10_000_000)
+        with self.assertRaises(ValueError):  # one transfer, one deposit
+            market.request_deposit("other", "bep20", txid, 10_000_000)
+        self.assertEqual(market.balance("me"), 0)
+        market.settle_deposit(first, False, "Sai số tiền")
+        second = market.request_deposit("me", "bep20", txid, 4_500_000)  # a rejected TxID can be sent again
+        market.settle_deposit(second, True)
+        with self.assertRaises(ValueError):
+            market.settle_deposit(second, True)
+        self.assertEqual(market.balance("me"), 112_500)
+        self.assertEqual([(row["state"], row["amount"]) for row in market.deposits("me")], [("approved", 112_500), ("rejected", 250_000)])
 
     def test_blocked_customers_are_ignored_until_unblocked(self):
         self.store.set_blocked(200, True)

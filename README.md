@@ -63,6 +63,8 @@ Mục **Gemini** ưu tiên chín gói trong `app/bot/navigation.py` theo tên s�
 
 API nguồn hàng cung cấp danh mục, giá, tồn kho và điều kiện mua. Bot giữ bản đồng bộ gần nhất trong tệp SQLite danh mục cạnh cơ sở dữ liệu cửa hàng khi API lỗi. Với gói hỗ trợ thanh toán VND, bot bán theo giá bot shop đặt trong trang quản trị (mặc định là giá nguồn hàng), kiểm tra số dư nhập hàng và đặt hàng ở nguồn theo giá nguồn sau khi xác nhận thanh toán. Hàng tự nhập (sản phẩm và tài khoản thêm từ trang quản trị) hiện chung danh mục, trong mục thương hiệu shop chọn (để trống thì đoán theo tên), kèm mô tả trong trang chi tiết; bot bán qua chuyển khoản hoặc ví, tự giao lần lượt từng tài khoản trong kho rồi gửi hướng dẫn sử dụng nếu có; khi kho hết sau một đơn, bot báo quản trị viên nếu bật `NOTIFY_SOLDOUT`.
 
+Khi đặt `MARKET_DB` (tệp `market.sqlite3` dùng chung) và `MARKET_ACCOUNT` (tên tài khoản web của shop), bot bán thêm gói shop lấy từ chợ của trang quản trị. Gói chỉ hiện khi giá bot từ giá tối thiểu treo trở lên, và khách chỉ đặt được khi ví chợ shop đủ trả giá chợ. Sau khi khách trả tiền, bot lấy tài khoản từ kho của người bán, trừ ví chợ shop và cộng ví chợ người bán; người bán hết hàng thì bot hoàn ví chợ và hoàn tiền vào ví khách.
+
 `app/assets/brand-icons.json` lưu bộ emoji Telegram cho logo trên nút. Bot gắn logo trực tiếp vào nút nếu có quyền dùng emoji tùy chỉnh và dùng biểu tượng nhận diện có sẵn khi cần. Hình nhận diện lấy từ trang của từng thương hiệu cùng các bộ icon công khai. [Telegram Bot API](https://core.telegram.org/bots/api#inlinekeyboardbutton) · [Simple Icons](https://github.com/simple-icons/simple-icons) · [Lobe Icons](https://github.com/lobehub/lobe-icons) · [Devicon](https://github.com/devicons/devicon)
 
 ## Dữ liệu và kiểm thử

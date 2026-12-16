@@ -17,6 +17,7 @@ from app.bot.navigation import (
     search_text,
 )
 from app.config import APP_DIR
+from app.services.market import Market
 from app.services.payments.binance import (
     BINANCE_CHANNELS, USDT_UNIT, BinanceError, binance_transfer_for, usdt_label, usdt_units,
 )
@@ -26,7 +27,7 @@ from app.services.payments.sepay_orders import (
     SupplierFundsUnavailable, fetch_qr_image, qr_details, shop_price, transfer_for,
 )
 from app.services.supplier import (
-    GROUPS, OWN_PREFIX, CatalogError, Fulfillment, SupplierProduct, accepts_quantity, fetch_balance, fetch_products,
+    GROUPS, MARKET_PREFIX, OWN_PREFIX, CatalogError, Fulfillment, SupplierProduct, accepts_quantity, fetch_balance, fetch_products,
     format_stock, fulfill_order, purchase_fields, purchase_parameters, source_ref, valid_purchase_input,
 )
 
@@ -318,7 +319,8 @@ class ShopBot:
         self.username = username
         self.sync = sync
         self.brand_icons = brand_icons or {}
-        self.own_brands = {}  # own product id -> brand key the shop chose, refreshed by source_stock
+        self.own_brands = {}  # own or market product id -> brand key its seller chose, refreshed by source_stock
+        self.market = Market(settings.market_db) if settings.market_db and settings.market_account else None
         self.menu_icons = menu_icons or {}
         self.catalog_deliveries = {}
         self.catalog_refreshes = {}
@@ -554,6 +556,14 @@ class ShopBot:
                                                    "VND", row["stock"], row["description"]) for row in own]
             self.own_brands = {OWN_PREFIX + row["sku"]: BRAND_KEYS[row["category"]]
                                for row in own if row["category"] in BRAND_KEYS}
+            if self.market:
+                # Other sellers' stock taken from the market: the price is what the market charges this shop.
+                # A shop price under the seller's minimum keeps the product out of the bot.
+                market = [(product, listing) for product, listing in self.market.products(self.settings.market_account)
+                          if (offer := offers.get(product.product_id)) and (offer["sale_price"] or 0) >= listing["min_price"]]
+                products = products + [product for product, _ in market]
+                self.own_brands |= {product.product_id: BRAND_KEYS[listing["category"]]
+                                    for product, listing in market if listing["category"] in BRAND_KEYS}
         available = []
         for product in products:
             count = product.stock
@@ -911,7 +921,11 @@ class ShopBot:
             return
         try:
             balance = None
-            if not settings.test and not product.product_id.startswith(OWN_PREFIX):
+            if product.product_id.startswith(MARKET_PREFIX):
+                # shortcut: in-flight supplier orders also count against the market wallet; split the reserve by source
+                # if that ever blocks a sale the wallet could pay for.
+                balance = self.market.balance(settings.market_account) if self.market else 0
+            elif not settings.test and not product.product_id.startswith(OWN_PREFIX):
                 if monotonic() < self.balance_retry_after:
                     raise SupplierFundsUnavailable
                 balance = fetch_balance(settings.supplier_key)
@@ -1761,6 +1775,10 @@ class ShopBot:
                     self.bank_orders.finish(job, Fulfillment("rejected"))
                 elif self.settings.notify_soldout and not self.store.product(job["product_id"].removeprefix(OWN_PREFIX))["stock"]:
                     self.notify_admins(f"📦 Hết hàng: {job['title']}\nNhập thêm tài khoản trong trang quản trị › Sản phẩm.")
+                return True
+            elif job.get("product_id", "").startswith(MARKET_PREFIX):
+                delivery = self.market.deliver(self.settings.market_account, job) if self.market else None
+                self.bank_orders.finish(job, Fulfillment("fulfilled", delivery) if delivery else Fulfillment("rejected"))
                 return True
             else:
                 work = self.executor.submit(fulfill_order, self.settings.supplier_key, job, self.settings.test)
