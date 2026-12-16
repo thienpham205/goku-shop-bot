@@ -334,6 +334,7 @@ class ShopBot:
         self.balance_retry_after = 0
         self.warranty_prompts = {}
         self.broadcast_retry_at = 0
+        self.extras_at = 0
 
     def send(self, chat, text, **params):
         return self.api.call("sendMessage", chat_id=chat, text=text,
@@ -547,19 +548,23 @@ class ShopBot:
         self.deliver_catalog(chat, text, rows, footer, message_id)
 
     def source_stock(self, snapshot=None):
-        fetched, products = self.sync.catalog.load() if snapshot is None else snapshot
+        fetched, catalog = self.sync.catalog.load() if snapshot is None else snapshot
+        # With a market, the catalog is the admin's source: it reaches the bot only as market goods the shop took.
+        products = [] if self.market else catalog
         offers = self.bank_orders.offers() if self.bank_orders else {}
         if self.bank_orders:
             # The shop's own stock sells the same way as the source catalog, priced in VND.
             own = self.store.products(limit=-1, in_stock=True)
-            products = products + [SupplierProduct(OWN_PREFIX + row["sku"], row["name"], "account", str(row["price"]),
-                                                   "VND", row["stock"], row["description"]) for row in own]
+            # A slot product has no inventory: the buyer leaves an email and the shop hands it over by hand.
+            products = products + [SupplierProduct(OWN_PREFIX + row["sku"], row["name"], row["kind"], str(row["price"]),
+                                                   "VND", None if row["kind"] == "slot" else row["stock"], row["description"])
+                                   for row in own]
             self.own_brands = {OWN_PREFIX + row["sku"]: BRAND_KEYS[row["category"]]
                                for row in own if row["category"] in BRAND_KEYS}
             if self.market:
                 # Other sellers' stock taken from the market: the price is what the market charges this shop.
                 # A shop price under the seller's minimum keeps the product out of the bot.
-                market = [(product, listing) for product, listing in self.market.products(self.settings.market_account)
+                market = [(product, listing) for product, listing in self.market.products(self.settings.market_account, catalog)
                           if (offer := offers.get(product.product_id)) and (offer["sale_price"] or 0) >= listing["min_price"]]
                 products = products + [product for product, _ in market]
                 self.own_brands |= {product.product_id: BRAND_KEYS[listing["category"]]
@@ -594,7 +599,10 @@ class ShopBot:
             rows.append([button(t("by_brand"), "source")])
             self.show(chat, f"<b>{t('product_types')}</b>", rows, message_id, parse_mode="HTML")
             return
-        brands = sorted({brand for product in products for brand in self.item_brands(product)}, key=brand_sort_key)
+        # The shop's folder order from the web admin comes first; brands it did not place follow in the usual order.
+        order = (self.store.settings().get("brand_order") or "").split(",")
+        brands = sorted({brand for product in products for brand in self.item_brands(product)},
+                        key=lambda key: (order.index(key) if key in order else len(order), brand_sort_key(key)))
         brand_buttons = []
         for key in brands:
             title = t("group_other") if key == "other" else BRANDS[key]
@@ -708,7 +716,7 @@ class ShopBot:
             self.show(chat, t("sold_out"), rows, message_id)
             return
         product, count = selected
-        price = self.bank_orders.price(product) if self.bank_orders else None
+        price = self.bank_orders.price(product, buyer=chat) if self.bank_orders else None
         choose_quantity = price is not None and accepts_quantity(product)
         stock_text = format_stock(count)
         detail = (t("price_stock", price=vnd(price), stock=stock_text) if price is not None else
@@ -760,7 +768,7 @@ class ShopBot:
             self.send(chat, t("sold_out"))
             return
         product, count = selected
-        unit_price = self.bank_orders.price(product)
+        unit_price = self.bank_orders.price(product, buyer=chat)
         if unit_price is None or not accepts_quantity(product):
             self.purchase_drafts.pop(chat, None)
             self.send(chat, t("purchase_input_changed"))
@@ -771,7 +779,7 @@ class ShopBot:
         if not 1 <= quantity <= count:
             self.prompt_purchase_quantity(chat, draft, count, invalid=True)
             return
-        total = self.bank_orders.price(product, quantity)
+        total = self.bank_orders.price(product, quantity, buyer=chat)
         if total is None:
             self.send(chat, t("purchase_input_changed"))
             return
@@ -847,7 +855,9 @@ class ShopBot:
     def source_invoice(self, chat, reference, *, method=None, price=None, checkout_message=None, inputs=None, quantity=None):
         t = translator(self.store.language(chat))
         settings = self.settings
-        if not self.bank_orders or not self.sync or not settings.supplier_key:
+        key = self.catalog_source()[0]
+        # A market bot also sells its own and other sellers' stock while the admin has no source key.
+        if not self.bank_orders or not self.sync or not (key or self.market):
             self.send(chat, t("checkout_unavailable"))
             return
         existing = self.bank_orders.order_for_checkout(chat, checkout_message, reference)
@@ -862,7 +872,7 @@ class ShopBot:
             self.send(chat, t("bank_unavailable"))
             return
         snapshot = None
-        if method in {"bank", "wallet"} and not settings.test:
+        if method in {"bank", "wallet"} and not settings.test and key:
             try:
                 snapshot = self.sync.checkout_snapshot()
             except CatalogError:
@@ -878,11 +888,11 @@ class ShopBot:
             self.send(chat, t("quantity_changed_stock", stock=format_stock(count)),
                       reply_markup=keyboard([button(t("change_quantity"), f"sq:{reference}")]))
             return
-        if quantity is None and accepts_quantity(product) and (unit_price := self.bank_orders.price(product)) is not None:
+        if quantity is None and accepts_quantity(product) and (unit_price := self.bank_orders.price(product, buyer=chat)) is not None:
             draft = self.start_purchase_draft(chat, product, unit_price)
             self.prompt_purchase_quantity(chat, draft, count)
             return
-        current = self.bank_orders.price(product, quantity)
+        current = self.bank_orders.price(product, quantity, buyer=chat)
         if current is None:
             self.send(chat, t("checkout_unquoted"))
             return
@@ -925,6 +935,11 @@ class ShopBot:
                 # shortcut: in-flight supplier orders also count against the market wallet; split the reserve by source
                 # if that ever blocks a sale the wallet could pay for.
                 balance = self.market.balance(settings.market_account) if self.market else 0
+                if self.market and self.market.source_listing(product.product_id) and not settings.test:
+                    # the admin's source balance pays the source; it must cover this order too
+                    if monotonic() < self.balance_retry_after:
+                        raise SupplierFundsUnavailable
+                    balance = min(balance, fetch_balance(self.catalog_source()[0]))
             elif not settings.test and not product.product_id.startswith(OWN_PREFIX):
                 if monotonic() < self.balance_retry_after:
                     raise SupplierFundsUnavailable
@@ -976,6 +991,11 @@ class ShopBot:
             self.send(chat, t("wallet_unavailable"))
             return
         lines = [f"👛 {t('wallet_balance')} <b>{vnd(self.bank_orders.balance(chat))}</b>"]
+        promo = self.store.settings()
+        percent, until = int(promo.get("topup_bonus_percent") or 0), int(promo.get("topup_bonus_until") or 0)
+        if percent and (not until or time() <= until):
+            ends = f" ({datetime.fromtimestamp(until, timezone(timedelta(hours=7))):%d/%m/%Y})" if until else ""
+            lines.append("\n" + t("topup_bonus", minimum=vnd(int(promo.get("topup_bonus_min") or 0)), percent=percent, until=ends))
         history = self.bank_orders.wallet_history(chat)
         if history:
             lines.append(f"\n<b>{t('recent_activity')}</b>")
@@ -1444,6 +1464,32 @@ class ShopBot:
         self.store.warranty_notified(row["code"])
         return True
 
+    def process_shop_extras(self):
+        """Referral rewards and new-stock alerts, at most once a minute."""
+        if not self.bank_orders or monotonic() < self.extras_at:
+            return
+        self.extras_at = monotonic() + 60
+        if self.market:
+            self.market.release(due_only=True)  # held market money whose warranty period ended
+        settings = self.store.settings()
+        for referrer, _, reward in self.bank_orders.reward_referrals(int(settings.get("referral_percent") or 0)):
+            try:
+                self.send(referrer, translator(self.store.language(referrer))("referral_reward", amount=vnd(reward)))
+            except TelegramError:
+                pass  # the reward is already in the wallet; the message is only a courtesy
+        if self.sync is None:
+            return
+        _, stock = self.source_stock()
+        # Only the shop's own and market stock: the source catalog comes and goes too often to announce.
+        fresh = self.store.newly_stocked(product.product_id for product, _ in stock
+                                         if product.product_id.startswith((OWN_PREFIX, MARKET_PREFIX))
+                                         and not (self.market and self.market.source_listing(product.product_id)))
+        if fresh and settings.get("restock_notice") == "1":
+            names = [f"• {product.name}" for product, _ in stock if product.product_id in fresh]
+            more = f"\n… và {len(names) - 10} gói khác" if len(names) > 10 else ""
+            self.store.create_broadcast("🆕 Shop vừa có hàng mới:\n" + "\n".join(names[:10]) + more
+                                        + "\n\nMở bot và bấm Mua hàng để xem.")
+
     def process_broadcast(self, budget=1.5):
         if self.broadcast_retry_at > monotonic():
             return True
@@ -1545,8 +1591,16 @@ class ShopBot:
             self.invoice(chat, value)
         elif action == "profile":
             t = translator(self.store.language(chat))
-            self.show(chat, f"{t('profile')}\n\nTelegram ID: {chat}",
-                      [[button(t("orders"), "orders")], [button(t("menu"), "home")]], message_id)
+            text = f"{t('profile')}\n\nTelegram ID: {chat}"
+            percent = int(self.store.settings().get("referral_percent") or 0) if self.bank_orders else 0
+            if percent:
+                invited, earned = self.store.db.execute("""
+                    SELECT (SELECT count(*) FROM bot_customers WHERE referrer=?),
+                           (SELECT coalesce(sum(delta), 0) FROM wallet_ledger WHERE buyer=? AND kind='bonus' AND reference GLOB 'REF-*')
+                """, (chat, chat)).fetchone()
+                text += "\n\n" + t("referral_link", percent=percent, link=f"https://t.me/{self.username}?start=ref{chat}",
+                                    invited=invited, earned=vnd(earned))
+            self.show(chat, text, [[button(t("orders"), "orders")], [button(t("menu"), "home")]], message_id, parse_mode="HTML")
         elif action == "orders":
             self.purchases(chat, "")
         elif action == "wallet":
@@ -1683,6 +1737,10 @@ class ShopBot:
             self.show_product(chat, args[5:])
         elif command == "/start" and re.fullmatch(r"source_[a-f0-9]{24}", args):
             self.source_detail(chat, args[7:])
+        elif command == "/start" and re.fullmatch(r"ref[0-9]{1,15}", args):
+            if self.bank_orders:
+                self.bank_orders.refer(chat, int(args[3:]))
+            self.home(chat)
         elif command == "/start":
             self.home(chat)
         elif command == "/lang":
@@ -1734,6 +1792,8 @@ class ShopBot:
             elif job["state"] in {"pending", "expired"}:
                 self.bank_orders.record_transfer(job["code"], result)
             else:
+                if self.market and job["product_id"].startswith(MARKET_PREFIX):
+                    self.market.settle_source(self.settings.market_account, job, result)
                 self.bank_orders.finish(job, result)
         # No supplier job is in flight here, so a cancelled order cannot also be bought.
         self.bank_orders.apply_cancellations()
@@ -1771,19 +1831,37 @@ class ShopBot:
                     return False
                 work = self.executor.submit(transfer_for, self.settings.sepay, job)
             elif job.get("product_id", "").startswith(OWN_PREFIX):
+                product = self.store.product(job["product_id"].removeprefix(OWN_PREFIX))
+                if product and product["kind"] == "slot":
+                    if self.bank_orders.hold_for_shop(job) and self.settings.notify_orders:
+                        email = json.loads(job["purchase_data"]).get("customer_email", "")
+                        self.notify_admins(f"🎟 Đơn slot {job['code']}\n{job['title']} · {vnd(job['amount'])}\nEmail: {email}\n"
+                                           "Làm xong bấm Đã xong trong trang quản trị › Đơn hàng.")
+                    return True
                 if not self.bank_orders.deliver_stock(job):
                     self.bank_orders.finish(job, Fulfillment("rejected"))
                 elif self.settings.notify_soldout and not self.store.product(job["product_id"].removeprefix(OWN_PREFIX))["stock"]:
                     self.notify_admins(f"📦 Hết hàng: {job['title']}\nNhập thêm tài khoản trong trang quản trị › Sản phẩm.")
                 return True
             elif job.get("product_id", "").startswith(MARKET_PREFIX):
-                delivery = self.market.deliver(self.settings.market_account, job) if self.market else None
-                self.bank_orders.finish(job, Fulfillment("fulfilled", delivery) if delivery else Fulfillment("rejected"))
-                return True
+                listing = self.market.source_listing(job["product_id"]) if self.market else None
+                if listing is None:
+                    delivery = self.market.deliver(self.settings.market_account, job) if self.market else None
+                    self.bank_orders.finish(job, Fulfillment("fulfilled", delivery) if delivery else Fulfillment("rejected"))
+                    return True
+                work = self.executor.submit(fulfill_order, self.catalog_source()[0], {**job, "product_id": listing["sku"]},
+                                            self.settings.test)
             else:
                 work = self.executor.submit(fulfill_order, self.settings.supplier_key, job, self.settings.test)
             self.bank_job = (job, work)
         return bool(self.bank_job)
+
+    def catalog_source(self):
+        """(key, seconds) the catalog syncs with: the admin's source key, refreshed here only at checkout, when the
+        bot sells through the market; else the bot's own key and timer."""
+        if self.market:
+            return self.market.source_settings()["key"], 0
+        return self.settings.supplier_key, self.settings.sync_seconds
 
     def process_payment_work(self):
         row = self.store.next_payment_work()
@@ -1821,11 +1899,11 @@ class ShopBot:
                         self.api = Telegram(settings)
                     if refresh_branding and (settings.brand_logos, settings.admin_ids) != (self.settings.brand_logos, self.settings.admin_ids):
                         self.brand_icons, self.menu_icons = refresh_branding(settings, self.api)
-                    if self.sync and (settings.supplier_key, settings.sync_seconds) != (self.sync.key, self.sync.seconds):
-                        if self.sync.future is not None:
-                            self.sync.future.cancel()
-                        self.sync.configure(settings.supplier_key, settings.sync_seconds)
                     self.settings = settings
+                if self.sync and (source := self.catalog_source()) != (self.sync.key, self.sync.seconds):
+                    if self.sync.future is not None:
+                        self.sync.future.cancel()
+                    self.sync.configure(*source)
                 updates = self.api.call("getUpdates", offset=offset, timeout=poll_timeout, limit=30, request_timeout=15,
                                         allowed_updates=["message", "callback_query", "pre_checkout_query"])
                 if on_ready is not None:
@@ -1846,6 +1924,7 @@ class ShopBot:
                 catalog_pending = self.process_catalog_work()
                 broadcast_pending = self.process_broadcast()
                 warranty_pending = self.process_warranty_notices()
+                self.process_shop_extras()
                 if (bank_pending or sepay_pending or catalog_pending or broadcast_pending or warranty_pending
                         or self.catalog_refreshes) and poll_timeout:
                     poll_timeout = 1

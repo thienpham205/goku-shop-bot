@@ -65,6 +65,8 @@ API nguồn hàng cung cấp danh mục, giá, tồn kho và điều kiện mua.
 
 Khi đặt `MARKET_DB` (tệp `market.sqlite3` dùng chung) và `MARKET_ACCOUNT` (tên tài khoản web của shop), bot bán thêm gói shop lấy từ chợ của trang quản trị. Gói chỉ hiện khi giá bot từ giá tối thiểu treo trở lên, và khách chỉ đặt được khi ví chợ shop đủ trả giá chợ. Sau khi khách trả tiền, bot lấy tài khoản từ kho của người bán, trừ ví chợ shop và cộng ví chợ người bán; người bán hết hàng thì bot hoàn ví chợ và hoàn tiền vào ví khách.
 
+Khi có `MARKET_DB`, bot không dùng `CANBOSO_API_KEY` riêng để bày bán nữa (khóa cũ chỉ để xử lý nốt các đơn nguồn đã tạo). Nguồn hàng là của quản trị viên: khóa API lưu trong `market.sqlite3`, danh mục nằm ở `source.sqlite3` cạnh đó, và mỗi gói nguồn là một gói chợ có giá chợ bằng giá nguồn. Shop lấy gói xuống treo và đặt giá như hàng chợ khác. Khi khách trả tiền, bot mua ở nguồn bằng khóa của quản trị viên; nguồn nhận đơn thì ví chợ shop bị trừ giá nguồn và cộng cho quản trị viên, nguồn hủy thì tiền về lại ví chợ shop. Không có khóa thì các gói nguồn tạm hết hàng.
+
 `app/assets/brand-icons.json` lưu bộ emoji Telegram cho logo trên nút. Bot gắn logo trực tiếp vào nút nếu có quyền dùng emoji tùy chỉnh và dùng biểu tượng nhận diện có sẵn khi cần. Hình nhận diện lấy từ trang của từng thương hiệu cùng các bộ icon công khai. [Telegram Bot API](https://core.telegram.org/bots/api#inlinekeyboardbutton) · [Simple Icons](https://github.com/simple-icons/simple-icons) · [Lobe Icons](https://github.com/lobehub/lobe-icons) · [Devicon](https://github.com/devicons/devicon)
 
 ## Dữ liệu và kiểm thử

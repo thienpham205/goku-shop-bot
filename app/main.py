@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+from pathlib import Path
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -88,7 +89,9 @@ def main():
         ])
         DATA.mkdir(exist_ok=True)
         path = DATA / (f"shop-test-{identity['id']}.sqlite3" if settings.test else f"shop-{identity['id']}.sqlite3")
-        catalog = SupplierCatalog(DATA / "canboso.sqlite3")
+        # A bot that sells through the market reads the admin's source catalog beside the market database.
+        catalog = SupplierCatalog(Path(settings.market_db).with_name("source.sqlite3") if settings.market_db and settings.market_account
+                                  else DATA / "canboso.sqlite3")
         store = ShopStore(path)
         try:
             LOG.info("@%s đã chạy. Ctrl+C để dừng.", identity["username"])

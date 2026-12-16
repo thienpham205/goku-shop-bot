@@ -152,6 +152,13 @@ MESSAGES = {
     "wallet_refund": ("Hoàn ví", "Wallet refund"),
     "wallet_withdrawal": ("Giữ tiền rút", "Withdrawal hold"),
     "wallet_withdrawal_return": ("Hoàn tiền rút", "Withdrawal returned"),
+    "wallet_bonus": ("Thưởng", "Bonus"),
+    "referral_link": ("🎁 <b>Giới thiệu bạn bè</b>\nGửi link này cho bạn bè. Khi họ mua đơn đầu tiên, bạn được thưởng {percent}% giá trị đơn vào ví.\n{link}\n\nĐã mời: {invited} · Đã nhận: {earned}",
+                      "🎁 <b>Invite friends</b>\nShare this link. When a friend's first order is delivered, you get {percent}% of it in your wallet.\n{link}\n\nInvited: {invited} · Earned: {earned}"),
+    "referral_reward": ("🎁 Bạn được thưởng {amount} vào ví vì người bạn giới thiệu vừa mua đơn đầu tiên.",
+                        "🎁 {amount} was added to your wallet: a friend you invited just got their first order."),
+    "topup_bonus": ("🎁 Khuyến mãi nạp ví: nạp từ {minimum} được tặng thêm {percent}%{until}.",
+                    "🎁 Top-up promotion: top up {minimum} or more and get {percent}% extra{until}."),
     "expired": ("Hết hạn", "Expired"),
     "transfer_expired": ("Hết thời hạn chuyển khoản", "Bank transfer window expired"),
     "topup_unavailable": ("Nạp ví qua SePay chưa sẵn sàng.", "SePay top-ups are currently unavailable."),
@@ -230,6 +237,7 @@ EN_ORDER_STATES = {
     "supplier_pending": "Order is being processed",
     "awaiting_supplier_funds": "Payment received · awaiting delivery",
     "fulfilled": "Delivered", "review": "Under review", "expired": "Expired", "refunded": "Refunded to wallet",
+    "manual": "Paid · the shop is handling it",
 }
 EN_TOPUP_STATES = {
     "pending": "Awaiting bank transfer", "credited": "Added to wallet", "review": "Under review", "expired": "Expired",

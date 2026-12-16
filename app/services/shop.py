@@ -99,6 +99,8 @@ class ShopStore:
                 notified INTEGER NOT NULL DEFAULT 1
             );
             CREATE UNIQUE INDEX IF NOT EXISTS warranty_open_order ON warranty_requests(order_code) WHERE state='open';
+            CREATE TABLE IF NOT EXISTS shop_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS restock_seen (product_id TEXT PRIMARY KEY);
         """)
         with self.transaction():
             columns = {column["name"] for column in self.db.execute("PRAGMA table_info(products)")}
@@ -107,6 +109,15 @@ class ShopStore:
             for column in ("description", "guide"):
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE products ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            if "kind" not in columns:
+                # 'slot': nothing in the inventory, the buyer leaves an email and the shop hands it over by hand
+                self.db.execute("ALTER TABLE products ADD COLUMN kind TEXT NOT NULL DEFAULT 'account'")
+            customer_columns = {column["name"] for column in self.db.execute("PRAGMA table_info(bot_customers)")}
+            for column, definition in (("ctv", "INTEGER NOT NULL DEFAULT 0"), ("referrer", "INTEGER"), ("referred", "INTEGER")):
+                if column not in customer_columns:
+                    self.db.execute(f"ALTER TABLE bot_customers ADD COLUMN {column} {definition}")
+            if "outcome" not in {column["name"] for column in self.db.execute("PRAGMA table_info(warranty_requests)")}:
+                self.db.execute("ALTER TABLE warranty_requests ADD COLUMN outcome TEXT")
 
     @contextmanager
     def transaction(self):
@@ -135,7 +146,7 @@ class ShopStore:
         username = user.get("username", "")[:64]
         with self.db:
             self.db.execute("""
-                INSERT INTO bot_customers VALUES (?, ?, ?)
+                INSERT INTO bot_customers (user_id, display_name, username) VALUES (?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, username=excluded.username
                 WHERE display_name<>excluded.display_name OR username<>excluded.username
             """, (user["id"], name, username))
@@ -153,6 +164,36 @@ class ShopStore:
                 ON CONFLICT(sku) DO UPDATE SET name=excluded.name, price=excluded.price, active=1,
                     category_id=coalesce(excluded.category_id, products.category_id)
             """, (sku, name, price, self.category_id(category)))
+
+    def set_kind(self, sku, kind):
+        with self.db:
+            self.db.execute("UPDATE products SET kind=? WHERE sku=?", ("slot" if kind == "slot" else "account", sku))
+
+    def settings(self):
+        """Shop-wide sales settings the web admin edits and the bot reads as it goes."""
+        return dict(self.db.execute("SELECT key, value FROM shop_settings").fetchall())
+
+    def save_settings(self, values):
+        with self.transaction():
+            self.db.executemany("INSERT INTO shop_settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                [(key, str(value)) for key, value in values.items()])
+
+    def set_ctv(self, user_id, ctv):
+        with self.db:
+            return self.db.execute("UPDATE bot_customers SET ctv=? WHERE user_id=?", (int(ctv), user_id)).rowcount == 1
+
+    def newly_stocked(self, product_ids):
+        """Products in stock now that were not at the last call; the first call only remembers them."""
+        with self.transaction():
+            seeded = self.db.execute("SELECT 1 FROM shop_settings WHERE key='restock_seeded'").fetchone()
+            seen = {row[0] for row in self.db.execute("SELECT product_id FROM restock_seen")}
+            current = set(product_ids)
+            self.db.executemany("DELETE FROM restock_seen WHERE product_id=?", [(item,) for item in seen - current])
+            self.db.executemany("INSERT INTO restock_seen VALUES (?)", [(item,) for item in current - seen])
+            if not seeded:
+                self.db.execute("INSERT INTO shop_settings VALUES ('restock_seeded', '1')")
+                return set()
+            return current - seen
 
     def set_details(self, sku, category, description, guide):
         """Set a product's category (empty clears it), description and usage guide."""
@@ -192,7 +233,7 @@ class ShopStore:
             FROM products AS p LEFT JOIN categories AS c ON c.id=p.category_id WHERE (? OR p.active=1) AND (? IS NULL OR p.sku=?)
               AND (? IS NULL OR p.category_id=?)
             )
-            SELECT * FROM listing WHERE NOT ? OR stock>0
+            SELECT * FROM listing WHERE NOT ? OR stock>0 OR kind='slot'
             ORDER BY name COLLATE NOCASE, sku LIMIT ? OFFSET ?
         """, (int(time()), include_hidden, sku, sku, category_id, category_id, in_stock, limit, offset)).fetchall()
 
@@ -377,12 +418,13 @@ class ShopStore:
         return self.db.execute("SELECT code FROM warranty_requests WHERE order_code=? AND state='open'",
                                (order_code,)).fetchone()
 
-    def resolve_warranty(self, code, reply):
+    def resolve_warranty(self, code, reply, outcome="fixed"):
+        """Close an open request; the bot then sends the reply. Refunds and replacements go through BankOrders."""
         with self.db:
             return self.db.execute("""
-                UPDATE warranty_requests SET state='resolved', reply=?, resolved=?, notified=0
+                UPDATE warranty_requests SET state='resolved', outcome=?, reply=?, resolved=?, notified=0
                 WHERE code=? AND state='open'
-            """, (reply, int(time()), code)).rowcount == 1
+            """, (outcome, reply, int(time()), code)).rowcount == 1
 
     def warranty_notice(self):
         return self.db.execute("""

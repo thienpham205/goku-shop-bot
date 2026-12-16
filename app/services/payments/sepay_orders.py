@@ -34,11 +34,12 @@ STATES = {
     "supplier_pending": "Đơn đang được xử lý",
     AWAITING_SUPPLIER_FUNDS: "Đã nhận tiền · chờ cửa hàng giao",
     "review": "Cần đối soát", "expired": "Đã hết hạn", "refunded": "Đã hoàn ví",
+    "manual": "Đã nhận tiền · chờ shop xử lý",
 }
 
 
 # Never 'sending' or 'supplier_pending': a supplier purchase may already be under way.
-CANCELLABLE = ("pending", "paid", AWAITING_SUPPLIER_FUNDS, "review")
+CANCELLABLE = ("pending", "paid", AWAITING_SUPPLIER_FUNDS, "review", "manual")
 CANCELLABLE_SQL = ",".join(f"'{state}'" for state in CANCELLABLE)
 
 
@@ -46,12 +47,13 @@ class SupplierFundsUnavailable(Exception):
     pass
 
 
-def shop_price(product, offer, quantity=None):
-    """What the bot charges: the shop's price per unit when it set one, else the source price."""
+def shop_price(product, offer, quantity=None, ctv=False):
+    """What the bot charges: the shop's price per unit when it set one (its CTV price for a CTV), else the source price."""
     price = sale_cost(product, quantity=quantity)
-    if price is None or not offer or not offer["sale_price"]:
+    unit = offer and (ctv and offer["ctv_price"] or offer["sale_price"])
+    if price is None or not unit:
         return price
-    return offer["sale_price"] * (quantity or product.purchase_requirements.get("quantityFixed", 1))
+    return unit * (quantity or product.purchase_requirements.get("quantityFixed", 1))
 
 
 def source_cost(product, quantity=None):
@@ -64,7 +66,7 @@ WALLET_LEDGER = """
     CREATE TABLE IF NOT EXISTS wallet_ledger (
         id INTEGER PRIMARY KEY,
         buyer INTEGER NOT NULL,
-        kind TEXT NOT NULL CHECK(kind IN ('topup','purchase','refund','withdrawal','withdrawal_return')),
+        kind TEXT NOT NULL CHECK(kind IN ('topup','purchase','refund','withdrawal','withdrawal_return','bonus')),
         reference TEXT NOT NULL,
         delta INTEGER NOT NULL CHECK(delta <> 0),
         created INTEGER NOT NULL,
@@ -136,7 +138,7 @@ class BankOrders:
         """ + WALLET_LEDGER)
         with self.transaction():
             ledger_sql = self.db.execute("SELECT sql FROM sqlite_master WHERE name='wallet_ledger'").fetchone()[0]
-            if "'withdrawal'" not in ledger_sql:
+            if "'bonus'" not in ledger_sql:
                 self.db.execute("ALTER TABLE wallet_ledger RENAME TO wallet_ledger_legacy")
                 self.db.execute(WALLET_LEDGER)
                 self.db.execute("INSERT INTO wallet_ledger SELECT * FROM wallet_ledger_legacy")
@@ -163,6 +165,8 @@ class BankOrders:
             if "sale_price" not in offer_columns:
                 # NULL sells at the source price; 'price' only ever recorded the source price when saved.
                 self.db.execute("ALTER TABLE bank_offers ADD COLUMN sale_price INTEGER CHECK(sale_price > 0)")
+            if "ctv_price" not in offer_columns:
+                self.db.execute("ALTER TABLE bank_offers ADD COLUMN ctv_price INTEGER CHECK(ctv_price > 0)")
             if "received_amount" not in order_columns:
                 self.db.execute("ALTER TABLE bank_orders ADD COLUMN received_amount INTEGER")
                 self.db.execute("""
@@ -199,20 +203,79 @@ class BankOrders:
     def offers(self):
         return {row["product_id"]: row for row in self.db.execute("SELECT * FROM bank_offers")}
 
-    def save_offer(self, product_id, price, stock_limit, featured=None, sale_price=None):
+    def save_offer(self, product_id, price, stock_limit, featured=None, sale_price=None, ctv_price="keep"):
+        """ctv_price stays as stored unless given (None clears it)."""
         now = int(time())
+        keep = ctv_price == "keep"
         with self.db:
             self.db.execute("""
-                INSERT INTO bank_offers(product_id, price, stock_limit, featured, sale_price) VALUES (?, ?, ?, ?, ?)
+                INSERT INTO bank_offers(product_id, price, stock_limit, featured, sale_price, ctv_price) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(product_id) DO UPDATE SET price=excluded.price, stock_limit=excluded.stock_limit,
                     sale_price=excluded.sale_price,
+                    ctv_price=CASE WHEN ? THEN bank_offers.ctv_price ELSE excluded.ctv_price END,
                     featured=CASE WHEN ? IS NULL THEN bank_offers.featured WHEN ? = 0 THEN 0
                                   WHEN bank_offers.featured > 0 THEN bank_offers.featured ELSE ? END
-            """, (product_id, price, stock_limit, now if featured else 0, sale_price,
-                  featured, int(bool(featured)), now))
+            """, (product_id, price, stock_limit, now if featured else 0, sale_price, None if keep else ctv_price,
+                  keep, featured, int(bool(featured)), now))
 
-    def price(self, product, quantity=None):
-        return shop_price(product, self.offer(product.product_id), quantity)
+    def is_ctv(self, buyer):
+        row = self.db.execute("SELECT ctv FROM bot_customers WHERE user_id=?", (buyer,)).fetchone()
+        return bool(row and row[0])
+
+    def price(self, product, quantity=None, buyer=None):
+        return shop_price(product, self.offer(product.product_id), quantity, buyer is not None and self.is_ctv(buyer))
+
+    def refer(self, buyer, referrer):
+        """Remember who invited a customer who has not ordered yet; only the first inviter counts."""
+        with self.db:
+            return self.db.execute("""
+                UPDATE bot_customers SET referrer=?, referred=? WHERE user_id=? AND referrer IS NULL AND user_id<>?
+                AND EXISTS (SELECT 1 FROM bot_customers WHERE user_id=?)
+                AND NOT EXISTS (SELECT 1 FROM bank_orders WHERE buyer=?)
+            """, (referrer, int(time()), buyer, referrer, referrer, buyer)).rowcount == 1
+
+    def reward_referrals(self, percent):
+        """Credit inviters a share of each invited customer's first delivered order, once; returns what was paid."""
+        if not percent:
+            return []
+        now = int(time())
+        paid = []
+        with self.transaction():
+            rows = self.db.execute("""
+                SELECT c.user_id AS buyer, c.referrer, o.code, o.amount FROM bot_customers AS c
+                JOIN bank_orders AS o ON o.code=(SELECT code FROM bank_orders WHERE buyer=c.user_id AND state='fulfilled'
+                                                 ORDER BY created LIMIT 1)
+                WHERE c.referrer IS NOT NULL AND o.created>=c.referred
+                AND NOT EXISTS (SELECT 1 FROM wallet_ledger WHERE kind='bonus' AND reference='REF-'||c.user_id)
+            """).fetchall()
+            for row in rows:
+                reward = row["amount"] * percent // 100
+                if reward > 0:
+                    self.db.execute("INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'bonus',?,?,?)",
+                                    (row["referrer"], f"REF-{row['buyer']}", reward, now))
+                    paid.append((row["referrer"], row["buyer"], reward))
+        return paid
+
+    def topup_bonus(self, credit, now):
+        """Promotion on wallet top-ups: percent of the credit for top-ups of at least the minimum, until the end date."""
+        values = dict(self.db.execute("SELECT key, value FROM shop_settings WHERE key GLOB 'topup_bonus_*'").fetchall())
+        percent, minimum, until = (int(values.get(key) or 0) for key in ("topup_bonus_percent", "topup_bonus_min", "topup_bonus_until"))
+        if percent and credit >= minimum and (not until or now <= until):
+            return credit * percent // 100
+        return 0
+
+    def hold_for_shop(self, job):
+        """A paid slot order waits for the shop to hand it over by hand."""
+        with self.db:
+            return self.db.execute("""
+                UPDATE bank_orders SET state='manual', checked_after=0 WHERE code=? AND state='sending' AND attempts=?
+            """, (job["code"], job["attempts"])).rowcount == 1
+
+    def complete_manual(self, code, delivery):
+        with self.db:
+            return self.db.execute("""
+                UPDATE bank_orders SET state='fulfilled', delivery=?, notified=0, checked_after=0 WHERE code=? AND state='manual'
+            """, (delivery, code)).rowcount == 1
 
     def featured(self):
         return [row[0] for row in self.db.execute(
@@ -247,6 +310,67 @@ class BankOrders:
                                     (now + LATE_CHECK_SECONDS, row["code"]))
             self.db.execute("UPDATE bank_orders SET cancel_requested=0 WHERE cancel_requested=1")
         return len(rows)
+
+    def refund_warranty(self, code, reply):
+        """Close an open warranty request by refunding what its delivered order cost to the buyer's wallet.
+
+        Returns the amount refunded, or None when the request is closed, the order was not delivered or was refunded.
+        """
+        now = int(time())
+        with self.transaction():
+            row = self.db.execute("""
+                SELECT o.code, o.buyer, coalesce(-l.delta, o.received_amount) AS paid FROM warranty_requests AS w
+                JOIN bank_orders AS o ON o.code=w.order_code
+                LEFT JOIN wallet_ledger AS l ON l.kind='purchase' AND l.reference=o.code
+                WHERE w.code=? AND w.state='open' AND o.state='fulfilled'
+                AND NOT EXISTS (SELECT 1 FROM wallet_ledger WHERE kind='refund' AND reference=o.code)
+            """, (code,)).fetchone()
+            if row is None or not row["paid"]:
+                return None
+            # notified stays as it is: the warranty reply tells the buyer, not a second order notice
+            self.db.execute("UPDATE bank_orders SET state='refunded' WHERE code=?", (row["code"],))
+            self.db.execute("INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'refund',?,?,?)",
+                            (row["buyer"], row["code"], row["paid"], now))
+            self.db.execute("""
+                UPDATE warranty_requests SET state='resolved', outcome='refunded', reply=?, resolved=?, notified=0 WHERE code=?
+            """, (reply, now, code))
+        return row["paid"]
+
+    def replace_warranty(self, code, reply, accounts=""):
+        """Close an open warranty request with a new account: the one given, or the next free one of the shop's own stock.
+
+        Returns the account handed over, or None when the request is closed or the stock has none to spare.
+        """
+        now = int(time())
+        with self.transaction():
+            order = self.db.execute("""
+                SELECT o.* FROM warranty_requests AS w JOIN bank_orders AS o ON o.code=w.order_code
+                WHERE w.code=? AND w.state='open'
+            """, (code,)).fetchone()
+            if order is None:
+                return None
+            if not accounts:
+                if not order["product_id"].startswith(OWN_PREFIX):
+                    return None
+                sku = order["product_id"].removeprefix(OWN_PREFIX)
+                # paid orders still waiting for delivery hold their accounts
+                held = self.reserved(order["product_id"], ("paid", "sending"))
+                free = self.db.execute("""
+                    SELECT i.id, i.content FROM inventory AS i LEFT JOIN orders AS o ON o.item_id=i.id
+                    WHERE i.sku=? AND o.id IS NULL ORDER BY i.id LIMIT ?
+                """, (sku, held + 1)).fetchall()
+                if len(free) <= held:
+                    return None
+                self.db.execute("""
+                    INSERT INTO orders (id, buyer, sku, name, price, created, item_id) VALUES (?, ?, ?, ?, 0, ?, ?)
+                """, (f"{code}-1", order["buyer"], sku, order["title"], now, free[0]["id"]))
+                accounts = free[0]["content"]
+            self.db.execute("UPDATE bank_orders SET delivery=? WHERE code=?",
+                            (f"{order['delivery'] or ''}\n\nCấp bù {code}:\n{accounts}".strip(), order["code"]))
+            self.db.execute("""
+                UPDATE warranty_requests SET state='resolved', outcome='replaced', reply=?, resolved=?, notified=0 WHERE code=?
+            """, (f"{reply}\n\n{accounts}".strip(), now, code))
+        return accounts
 
     def reserved(self, product_id, states):
         marks = ",".join("?" * len(states))
@@ -289,7 +413,7 @@ class BankOrders:
             if chosen:
                 return chosen
             offer = self.offer(product.product_id)
-            amount = shop_price(product, offer, quantity)
+            amount = shop_price(product, offer, quantity, self.is_ctv(buyer))
             if params is None or amount is None or (expected_price is not None and amount != expected_price):
                 return None
             details = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -459,7 +583,7 @@ class BankOrders:
             if existing:
                 return ("existing", existing)
             offer = self.offer(product.product_id)
-            if params is None or cost is None or price != shop_price(product, offer, quantity):
+            if params is None or cost is None or price != shop_price(product, offer, quantity, self.is_ctv(buyer)):
                 return ("price", None)
             if self.remaining(product, offer) < params["quantity"]:
                 return ("stock", None)
@@ -578,9 +702,13 @@ class BankOrders:
             """, (transaction_id,amount,code,channel)).fetchone()
             if row:
                 credit = amount if row["channel"] == "sepay" else row["amount"]
+                now = int(time())
                 self.db.execute("""
                     INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'topup',?,?,?)
-                """, (row["buyer"],code,credit,int(time())))
+                """, (row["buyer"],code,credit,now))
+                if bonus := self.topup_bonus(credit, now):
+                    self.db.execute("INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'bonus',?,?,?)",
+                                    (row["buyer"], f"{code}-BONUS", bonus, now))
 
     def finish(self, job, result):
         state = {"rejected": "review", "queued": "paid"}.get(result.state, result.state)
