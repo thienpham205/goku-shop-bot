@@ -198,13 +198,28 @@ class ShopToolsTests(TestCase):
         self.assertEqual(listed(), {})  # without the admin's key the bot cannot buy at the source
         market.configure_source("admin-key", "admin")
 
+        # An empty seller wallet must never prompt a buyer to fund their own wallet.
+        for action in ("wc", "qp", "wp"):
+            self.click(f"{action}:{reference}:50000:12", message_id=13)
+            notice = self.api.sent("sendMessage")[-1]
+            self.assertIn("không cần nạp thêm", notice["text"])
+            self.assertNotIn("40.000", notice["text"])
+            self.assertNotIn("reply_markup", notice)
+        self.assertFalse(self.orders.history(200))
+        self.click(f"wc:{reference}:50000:12", buyer=100, message_id=13)
+        self.assertIn("thiếu 40.000 ₫", self.api.sent("sendMessage")[-1]["text"])
         self.fund(100_000)
+        market.adjust("me", 39_999, "Nạp tiền mặt")
         self.click(f"wp:{reference}:50000:12", message_id=13)
-        self.assertIn("tạm dừng nhận thanh toán", self.api.sent("sendMessage")[-1]["text"])  # the market wallet is empty
-        market.adjust("me", 100_000, "Nạp tiền mặt")
+        self.assertIn("tạm dừng nhận thanh toán", self.api.sent("sendMessage")[-1]["text"])
+        self.assertEqual(self.orders.balance(200), 100_000)
+        self.assertFalse(self.orders.history(200))
+        market.adjust("me", 1, "Đủ giá vốn")
         self.click(f"wp:{reference}:50000:12", message_id=13)
         order = self.orders.history(200)[0]
         self.assertEqual((order["amount"], order["cost"]), (50_000, 40_000))
+        self.assertEqual(self.orders.balance(200), 50_000)
+        market.adjust("me", 60_000, "Nạp thêm")
         bought = []
 
         def buy(key, job, test):

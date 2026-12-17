@@ -24,7 +24,7 @@ from app.services.payments.binance import (
 from app.services.payments.sepay import SepayError
 from app.services.payments.sepay_orders import (
     MAX_TOPUP, QUOTE_SECONDS, STATES, TOPUP_STATES, VN_TIME,
-    SupplierFundsUnavailable, fetch_qr_image, qr_details, shop_price, transfer_for,
+    SupplierFundsUnavailable, fetch_qr_image, qr_details, shop_price, source_cost, transfer_for,
 )
 from app.services.supplier import (
     GROUPS, MARKET_PREFIX, OWN_PREFIX, CatalogError, Fulfillment, SupplierProduct, accepts_quantity, fetch_balance, fetch_products,
@@ -758,6 +758,22 @@ class ShopBot:
         result = self.send(chat, text, reply_markup={"force_reply": True, "input_field_placeholder": t("quantity")})
         draft.prompt_id = result["message_id"]
 
+    def market_shortfall(self, chat, product, quantity, t):
+        # Don't invite a customer to top up when only the seller can resolve the shortage.
+        # The final checkout still checks fresh balances and pending reservations.
+        if not product.product_id.startswith(MARKET_PREFIX):
+            return False
+        cost = source_cost(product, quantity)
+        balance = self.market.balance(self.settings.market_account) if self.market else 0
+        if cost is None or balance >= cost:
+            return False
+        if chat in self.settings.admin_ids:
+            self.send(chat, t("market_short_admin", balance=vnd(balance), cost=vnd(cost), gap=vnd(cost - balance)),
+                      protect_content=True)
+        else:
+            self.send(chat, t("market_short_customer"))
+        return True
+
     def accept_purchase_quantity(self, chat, draft, text):
         t = translator(self.store.language(chat))
         reference = source_ref(draft.product.product_id)
@@ -836,6 +852,9 @@ class ShopBot:
         if len(pending) > 1:
             self.prompt_purchase_input(chat, draft, pending[1])
             return
+        if self.market_shortfall(chat, draft.product, None, t):
+            self.purchase_drafts.pop(chat, None)
+            return
         draft.prompt_id = None
         lines = [f"<b>{escape(draft.product.name)}</b>", f"{t('total')} <b>{vnd(draft.price)}</b>"]
         if email := draft.inputs.get("customer_email"):
@@ -898,6 +917,8 @@ class ShopBot:
             return
         if count < product.purchase_requirements.get("quantityFixed", 1):
             self.send(chat, t("sold_out"))
+            return
+        if self.market_shortfall(chat, product, quantity, t):
             return
         choice = f"{reference}:{current}" + (f":{checkout_message}" if checkout_message is not None else "")
         if method is None:
