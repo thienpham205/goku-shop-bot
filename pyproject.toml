@@ -13,4 +13,4 @@ include = ["app", "app.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-app = ["assets/brand-icons.json"]
+app = ["assets/brand-icons.json", "assets/animated-emoji.json"]

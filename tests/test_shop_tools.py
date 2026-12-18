@@ -1,13 +1,20 @@
+import json
+from io import BytesIO
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
-from app.bot.handlers import TelegramError
-from app.services.market import Market
-from app.services.shop import ShopStore
+from app.bot.handlers import TelegramError, can_use_button_logos
+from app.config import Settings
+from app.services.market import MONTH, Market, term_months
+from app.services.shop import GLOBAL_BOT, ShopStore
 from app.services.supplier import MARKET_PREFIX, OWN_PREFIX, Fulfillment, SupplierCatalog, SupplierProduct, source_ref
 from tests import test_wallet
 
@@ -82,6 +89,30 @@ class ShopToolsTests(TestCase):
         self.orders.save_offer(self.product.product_id, 40_000, None)  # back to the source price
         self.assertEqual(self.orders.price(self.product), 40_000)
 
+    def test_quantity_promotions_price_the_order_and_add_bonus_accounts(self):
+        self.store.upsert_product("netflix", "Netflix 1 tháng", 30_000)
+        self.store.add_stock("netflix", [f"acc{n}|pw" for n in range(1, 8)])
+        own = OWN_PREFIX + "netflix"
+        product = next(product for product, _ in self.bot.source_stock()[1] if product.product_id == own)
+        self.orders.save_promotions(own, 30_000, [{"kind": "percent", "min": 2, "percent": 10},
+                                                  {"kind": "percent", "min": 4, "percent": 20},
+                                                  {"kind": "price", "min": 3, "price": 25_000},
+                                                  {"kind": "bonus", "min": 3, "bonus": 1}])
+        # Only the highest tier of a kind counts, and the lower of the percent and per-unit prices wins.
+        self.assertEqual([self.orders.price(product, quantity) for quantity in (1, 2, 3, 4)], [30_000, 54_000, 75_000, 96_000])
+        self.fund(80_000)
+        status, order = self.orders.create_wallet_order(200, product, 75_000, 30, quantity=3)
+        self.assertEqual((status, order["quantity"], order["amount"]), ("created", 4, 75_000))
+        self.bot.process_bank_work()
+        self.assertEqual(self.orders.get(order["code"], 200)["delivery"].count("acc"), 4)
+        self.assertEqual(self.store.product("netflix")["stock"], 3)
+        # The bonus stops at what the stock still covers.
+        product = next(product for product, _ in self.bot.source_stock()[1] if product.product_id == own)
+        self.assertEqual(self.orders.bonus(product, 3, self.orders.offer(own)), 0)
+        self.assertIn("Từ 3 sản phẩm: tặng thêm 1", "\n".join(self.bot.promotion_labels(product, lambda key, **kw: {
+            "promotion_minimum": "Từ {quantity} sản phẩm: ", "promotion_bonus": "tặng thêm {quantity}",
+            "promotion_percent": "giảm {percent}%", "promotion_price": "đơn giá {price}"}[key].format(**kw))))
+
     def test_own_stock_sells_through_the_wallet_and_delivers_from_inventory(self):
         self.store.upsert_product("netflix", "Netflix 1 tháng", 30_000)
         self.store.add_stock("netflix", ["acc1|pw1", "acc2|pw2"])
@@ -122,6 +153,34 @@ class ShopToolsTests(TestCase):
         self.bot.process_bank_work()
         alert = [m for m in self.api.sent("sendMessage") if "Hết hàng" in m["text"]]
         self.assertEqual([m["chat_id"] for m in alert], [100])  # the admin hears the stock ran out
+
+    def test_reseller_names_a_market_product_its_own_way(self):
+        root = Path(self.directory.name)
+        seller = ShopStore(root / "seller.sqlite3")
+        self.addCleanup(seller.close)
+        seller.upsert_product("nf", "Netflix 1 tháng", 50_000)
+        seller.set_details("nf", "Netflix", "Dùng riêng", "Đăng nhập trên TV")
+        seller.add_stock("nf", ["a1|p"])
+        market = Market(root / "market.sqlite3")
+        self.addCleanup(market.close)
+        market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("nf"), 30_000, 35_000)
+        listing = market.listings()[0]
+        market.resell(listing["id"], "me", "ExampleBot")
+        product_id = MARKET_PREFIX + str(listing["id"])
+        self.orders.save_offer(product_id, 30_000, None, sale_price=40_000)
+        self.bot.market = market
+        self.bot.settings = replace(self.bot.settings, market_account="me")
+        self.assertEqual(market.guide(listing["id"], "me"), "Đăng nhập trên TV")  # the seller's guide by default
+        self.assertTrue(market.rename(listing["id"], "me", "Netflix Premium riêng", "Spotify", "Mô tả của shop", "Hướng dẫn của shop"))
+        product = next(item for item, _ in self.bot.source_stock()[1] if item.product_id == product_id)
+        self.assertEqual((product.name, product.description, self.bot.item_brands(product)),
+                         ("Netflix Premium riêng", "Mô tả của shop", ("spotify",)))
+        self.assertEqual(market.guide(listing["id"], "me"), "Hướng dẫn của shop")
+        self.assertEqual(market.listing(listing["id"])["name"], "Netflix 1 tháng")  # other resellers keep the seller's
+        market.rename(listing["id"], "me", "", "", "", "")
+        product = next(item for item, _ in self.bot.source_stock()[1] if item.product_id == product_id)
+        self.assertEqual((product.name, product.description), ("Netflix 1 tháng", "Dùng riêng"))
+        self.assertFalse(market.rename(listing["id"], "other", "x", "", "", ""))  # only a shop that resells it
 
     def test_market_resale_delivers_from_the_seller_and_moves_market_money(self):
         root = Path(self.directory.name)
@@ -171,6 +230,46 @@ class ShopToolsTests(TestCase):
         with self.assertRaises(ValueError):
             market.adjust("seller", -40_000, "Rút quá số dư")
 
+    def test_every_source_sells_in_one_market_and_is_bought_where_it_came_from(self):
+        market = Market(Path(self.directory.name) / "market.sqlite3")
+        self.addCleanup(market.close)
+        market.configure_deposits("", "", 25_000)
+        plus = {"sku": "7", "name": "ChatGPT Plus", "stock": 3}
+        for kind, price in (("sson", "2"), ("chipiti", "60000")):
+            market.configure_provider(kind, kind + "-key", "admin")
+            with patch("app.services.market.fetch_provider", return_value=(Decimal(9), [plus | {"price": Decimal(price)}])):
+                market.sync_provider(kind)
+        self.assertEqual([(row["sku"], row["seller"], row["price"], market.supply(row)[1]) for row in market.listings()],
+                         [("sson:7", "admin", 50_000, 3), ("chipiti:7", "admin", 60_000, 3)])
+        listing = market.listings()[0]
+        self.assertEqual(market.set_source_price(listing["id"], 55_000), 55_000)
+        market.resell(listing["id"], "me", "ExampleBot")
+        product_id = MARKET_PREFIX + str(listing["id"])
+        self.bot.market, self.bot.sync = market, SimpleNamespace(catalog=market.source)  # the main source has no key
+        self.bot.settings = replace(self.bot.settings, market_account="me", test=False)
+        self.orders.save_offer(product_id, 55_000, None, sale_price=70_000)
+        market.adjust("me", 100_000, "Nạp")
+        self.fund(200_000)
+        click = f"wp:{source_ref(product_id)}:70000:"
+        with patch("app.services.market.fetch_provider_balance", return_value=Decimal(1)):  # 25.000 đ left at the source
+            self.click(click + "12", message_id=13)
+        self.assertEqual(self.orders.balance(200), 200_000)
+        self.bot.balance_retry_after = 0
+        with patch("app.services.market.fetch_provider_balance", return_value=Decimal(9)):
+            self.click(click + "14", message_id=15)
+        order = self.orders.history(200)[0]
+        self.assertEqual((order["amount"], order["cost"]), (70_000, 55_000))
+        bought = []
+        with patch("app.bot.handlers.fulfill_provider", side_effect=lambda kind, key, job, rate, test: bought.append(
+                (kind, key, job["product_id"], job["cost"], rate)) or Fulfillment("fulfilled", "acc|pw", "S-1")):
+            self.bot.process_bank_work()
+            self.bot.process_bank_work()
+        self.assertEqual(bought, [("sson", "sson-key", "sson:7", 55_000, 25_000)])
+        self.assertEqual(self.orders.get(order["code"], 200)["delivery"], "acc|pw")
+        self.assertEqual((market.balance("me"), market.balance("admin")), (45_000, 55_000))
+        market.configure_provider("sson", "", "admin")
+        self.assertEqual(market.supply(listing)[1], 0)  # no key: nothing to sell there
+
     def test_admin_source_goods_are_market_goods_bought_with_the_admin_key(self):
         market = Market(Path(self.directory.name) / "market.sqlite3")
         self.addCleanup(market.close)
@@ -182,7 +281,7 @@ class ShopToolsTests(TestCase):
             self.assertEqual(market.sync_source(), 2)
         fetch.assert_called_once_with("admin-key")
         listing = market.listings()[0]
-        self.assertEqual((len(market.listings()), listing["seller"], listing["price"], listing["min_price"], market.stock(listing)),
+        self.assertEqual((len(market.listings()), listing["seller"], listing["price"], listing["min_price"], market.supply(listing)[1]),
                          (1, "admin", 40_000, 40_000, 5))  # the USD product cannot be quoted in VND
         market.resell(listing["id"], "me", "ExampleBot")
         product_id, reference = MARKET_PREFIX + str(listing["id"]), source_ref(MARKET_PREFIX + str(listing["id"]))
@@ -197,6 +296,11 @@ class ShopToolsTests(TestCase):
         market.configure_source("", "admin")
         self.assertEqual(listed(), {})  # without the admin's key the bot cannot buy at the source
         market.configure_source("admin-key", "admin")
+        self.assertTrue(market.hide_source(listing["id"], True))
+        market.list_source(market.source.load()[1])  # a sync does not bring it back
+        self.assertEqual((listed(), market.resold("me")), ({}, []))
+        market.hide_source(listing["id"], False)
+        self.assertEqual(listed(), {product_id: 5})  # back at the price the reseller had set
 
         self.fund(100_000)
         self.click(f"wp:{reference}:50000:12", message_id=13)
@@ -225,10 +329,29 @@ class ShopToolsTests(TestCase):
         self.assertEqual((market.balance("me"), market.balance("admin")), (100_000, 0))  # the source cancelled: paid back once
         self.assertEqual(market.trades("me")[0]["state"], "failed")
 
+        # The admin sells it on the market for more: the shop pays that, the source still gets its own price.
+        self.assertEqual(market.set_source_price(listing["id"], 45_000), 45_000)
+        self.assertIn("Giá chợ: 40.000 → 45.000", market.changes("me")[0]["note"])
+        self.assertEqual(market.set_source_price(listing["id"], 30_000), 40_000)  # never under the source price
+        market.set_source_price(listing["id"], 45_000)
+        with patch("app.services.market.fetch_products", return_value=source):
+            market.sync_source()
+        self.assertEqual(market.listing(listing["id"])["price"], 45_000)  # a sync keeps the admin's price
+        self.click(f"wp:{reference}:50000:15", message_id=15)
+        order = self.orders.history(200)[0]
+        self.assertEqual((order["amount"], order["cost"]), (50_000, 45_000))
+        bought.clear()
+        with patch("app.bot.handlers.fulfill_order", side_effect=lambda key, job, test: bought.append(job["cost"]) or
+                   Fulfillment("fulfilled", "acc2|pw", "SRC-2")):
+            self.bot.process_bank_work()
+            self.bot.process_bank_work()
+        self.assertEqual(bought, [40_000])  # the source is asked for its price
+        self.assertEqual((market.balance("me"), market.balance("admin")), (55_000, 45_000))  # the admin keeps 5.000 over it
+
         source[0] = replace(source[0], amount="55000")
         with patch("app.services.market.fetch_products", return_value=source):
             market.sync_source()
-        self.assertIn("Giá chợ: 40.000 → 55.000", market.changes("me")[0]["note"])
+        self.assertIn("Giá chợ: 45.000 → 55.000", market.changes("me")[0]["note"])  # the source went over the admin price
         self.assertEqual(listed(), {})  # 50.000 is now under the source price
 
     def test_market_keeps_part_of_a_sale_for_the_warranty_period(self):
@@ -236,7 +359,7 @@ class ShopToolsTests(TestCase):
         seller = ShopStore(root / "seller.sqlite3")
         self.addCleanup(seller.close)
         seller.upsert_product("nf", "Netflix 1 tháng", 50_000)
-        seller.add_stock("nf", ["a1|p", "a2|p", "a3|p"])
+        seller.add_stock("nf", ["a1|p", "a2|p", "a3|p", "a4|p"])
         market = Market(root / "market.sqlite3")
         self.addCleanup(market.close)
         market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("nf"), 30_000, 35_000)
@@ -256,12 +379,95 @@ class ShopToolsTests(TestCase):
         market.deliver("me", job | {"code": "TMS2"})
         self.assertEqual(market.release(seller="seller"), 1)  # the operator releases it early
         self.assertEqual((market.balance("seller"), market.held("seller")), (48_000, 0))
+        market.set_trust(listing["id"], "me", True)
+        market.deliver("me", job | {"code": "TMS2B"})
+        self.assertEqual((market.balance("seller"), market.held("seller")), (80_000, 0))  # this reseller waived the hold
+        market.set_trust(listing["id"], "me", False)
+        market.adjust("me", 100_000, "seed again")
         market.trust("seller", True)
         market.deliver("me", job | {"code": "TMS3"})
-        self.assertEqual((market.balance("seller"), market.held("seller")), (80_000, 0))  # trusted: paid in full
+        self.assertEqual((market.balance("seller"), market.held("seller")), (112_000, 0))  # trusted: paid in full
         self.assertEqual([(row["code"], row["hold_state"]) for row in market.trades("seller")],
-                         [("TMS3", None), ("TMS2", "released"), ("TMS1", "refunded")])
-        self.assertEqual([(row["name"], row["sold"]) for row in market.ranking()], [("Netflix 1 tháng", 3)])
+                         [("TMS3", None), ("TMS2B", None), ("TMS2", "released"), ("TMS1", "refunded")])
+        self.assertEqual([(row["name"], row["sold"]) for row in market.ranking()], [("Netflix 1 tháng", 4)])
+        # a hold on a 12-month product pays the seller one share a month; a refund takes back only what is left
+        with market.db:
+            market.db.execute("INSERT INTO holds (reference, seller, amount, release_at, months) VALUES ('me:Y1', 'seller', 1200, ?, 12)",
+                              (int(time()) - MONTH - 1,))
+        self.assertEqual(market.release(due_only=True), 1)
+        self.assertEqual(market.held("seller"), 1000)  # two of twelve shares are due
+        self.assertEqual(market.refund_hold("me", "Y1"), 1000)
+        self.assertEqual([term_months(name) for name in ("Capcut Pro Team 12 Tháng - BHF", "Canva 1 năm", "Outlook 6-36 Months", "Gmail")],
+                         [12, 12, 1, 1])
+        market.remove("seller", listing["id"])  # a reseller still hears about a listing taken off the market
+        self.assertEqual([(row["kind"], row["name"], row["bot"]) for row in market.changes("me")][0], ("removed", "Netflix 1 tháng", "SellerBot"))
+
+    def test_market_manual_product_waits_for_the_seller_to_hand_it_over(self):
+        root = Path(self.directory.name)
+        seller = ShopStore(root / "seller.sqlite3")
+        self.addCleanup(seller.close)
+        seller.upsert_product("yt", "YouTube nâng cấp chính chủ", 50_000)
+        seller.set_kind("yt", "manual")
+        market = Market(root / "market.sqlite3")
+        self.addCleanup(market.close)
+        market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("yt"), 30_000, 35_000)
+        listing = market.listings()[0]
+        market.resell(listing["id"], "me", "ExampleBot")
+        product_id, reference = MARKET_PREFIX + str(listing["id"]), source_ref(MARKET_PREFIX + str(listing["id"]))
+        self.orders.save_offer(product_id, 30_000, None, sale_price=40_000)
+        self.bot.market = market
+        self.bot.settings = replace(self.bot.settings, market_account="me")
+        self.assertIn(product_id, [entry[0].product_id for entry in self.bot.source_stock()[1]])  # no stock, still sold
+        self.fund(100_000)
+        market.adjust("me", 100_000, "seed")
+
+        def again():  # the bot looks at a waiting order again once its minute is up
+            with self.orders.db:
+                self.orders.db.execute("UPDATE bank_orders SET checked_after=0")
+            self.bot.process_bank_work()
+
+        self.click(f"wp:{reference}:40000:12", message_id=13)
+        first = self.orders.history(200)[0]
+        self.bot.process_bank_work()
+        again()
+        self.assertEqual(self.orders.get(first["code"], 200)["state"], "supplier_pending")  # waits for the seller
+        self.assertEqual((market.balance("me"), [row["code"] for row in market.waiting("seller")]), (70_000, [first["code"]]))
+        self.assertTrue(market.hand_over("seller", "me", first["code"], "yt-account|pw"))
+        self.assertFalse(market.hand_over("seller", "me", first["code"], "again"))  # once
+        again()
+        self.assertEqual(self.orders.get(first["code"], 200)["delivery"], "yt-account|pw")
+        self.assertEqual((market.balance("seller"), market.waiting("seller")), (30_000, []))
+
+        self.click(f"wp:{reference}:40000:14", message_id=15)
+        second = self.orders.history(200)[0]
+        self.bot.process_bank_work()
+        self.assertTrue(market.hand_over("seller", "me", second["code"], None))  # the seller cancels it
+        again()
+        self.assertEqual(self.orders.get(second["code"], 200)["state"], "refunded")
+        self.assertEqual((market.balance("me"), self.orders.balance(200)), (70_000, 60_000))
+
+        # A slot asks the buyer for an email, the seller sees it, and is told about the order once.
+        seller.set_kind("yt", "slot")
+        self.click(f"sourceitem:{reference}")
+        self.message("khach@example.com")
+        pay = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.click(next(entry["callback_data"] for row in pay for entry in row if entry["callback_data"].startswith("pw:")), message_id=16)
+        third = next(row for row in self.orders.history(200) if row["code"] not in {first["code"], second["code"]})
+        self.bot.process_bank_work()
+        self.assertEqual([(row["code"], row["email"]) for row in market.waiting("seller")], [(third["code"], "khach@example.com")])
+        self.assertEqual((market.balance("me"), market.balance("seller")), (40_000, 30_000))  # paid once it is handed over
+        self.bot.settings = replace(self.bot.settings, market_account="seller", notify_orders=True)  # now the seller's bot
+        for _ in range(2):
+            self.bot.extras_at = 0
+            self.bot.process_shop_extras()
+        told = [params for params in self.api.sent("sendMessage") if params["chat_id"] == 100 and third["code"] in params["text"]]
+        self.assertEqual(len(told), 1)
+        self.assertIn("Email: khach@example.com", told[0]["text"])
+        self.bot.settings = replace(self.bot.settings, market_account="me")
+        self.assertTrue(market.hand_over("seller", "me", third["code"], "Đã thêm vào gói"))
+        again()
+        self.assertEqual(self.orders.get(third["code"], 200)["delivery"], "Đã thêm vào gói")
+        self.assertEqual(market.balance("seller"), 60_000)
 
     def test_market_deposits_wait_for_the_operator(self):
         market = Market(Path(self.directory.name) / "market.sqlite3")
@@ -368,6 +574,23 @@ class ShopToolsTests(TestCase):
         self.orders.apply_cancellations()
         self.assertEqual(self.orders.balance(200), 50_000)
 
+    def test_hand_delivered_products_ask_nothing_and_wait_for_the_shop(self):
+        self.store.upsert_product("gpt", "ChatGPT Plus giao tay", 60_000)
+        self.store.set_kind("gpt", "manual")
+        self.assertEqual(self.store.product("gpt")["kind"], "manual")
+        product = next(product for product, _ in self.bot.source_stock()[1] if product.product_id == OWN_PREFIX + "gpt")
+        self.assertEqual((product.group, product.stock_label()), ("account", "∞"))  # no email asked, no inventory needed
+        self.fund(100_000)
+        status, order = self.orders.create_wallet_order(200, product, 60_000, None)
+        self.assertEqual(status, "created")
+        self.bot.process_bank_work()
+        self.assertEqual(self.orders.get(order["code"], 200)["state"], "manual")
+        self.assertIn("⏳ Đơn giao tay", self.api.sent("sendMessage")[-1]["text"])
+        self.assertNotIn("Email", self.api.sent("sendMessage")[-1]["text"])
+        self.assertTrue(self.orders.complete_manual(order["code"], "user|pass"))
+        self.store.set_kind("gpt", "nonsense")
+        self.assertEqual(self.store.product("gpt")["kind"], "account")
+
     def test_ctv_customers_pay_the_ctv_price(self):
         self.store.remember_customer({"id": 200, "first_name": "CTV"})
         self.orders.save_offer(self.product.product_id, 40_000, None, sale_price=55_000, ctv_price=45_000)
@@ -408,7 +631,17 @@ class ShopToolsTests(TestCase):
         self.click("profile", buyer=300)
         self.assertIn("start=ref300", self.api.sent("editMessageText")[-1]["text"])
         self.assertIn("Đã mời: 1", self.api.sent("editMessageText")[-1]["text"])
+        self.assertIn("thưởng 10% giá trị đơn", self.api.sent("editMessageText")[-1]["text"])
         self.assertEqual(self.orders.get(order["code"], 301)["state"], "fulfilled")
+        # A fixed reward pays the same amount whatever the first order cost.
+        self.store.remember_customer({"id": 302, "first_name": "K302"})
+        self.assertTrue(self.orders.refer(302, 300))
+        self.store.save_settings({"referral_amount": 15_000})
+        self.paid_order(buyer=302)
+        self.orders.finish(self.orders.next_job(), Fulfillment("fulfilled", "user:pass", "P2"))
+        self.assertEqual(self.orders.reward_referrals(10, 15_000), [(300, 302, 15_000)])
+        self.click("profile", buyer=300)
+        self.assertIn("thưởng 15.000", self.api.sent("editMessageText")[-1]["text"])
 
     def test_shop_orders_the_brand_folders(self):
         self.store.upsert_product("cv", "Canva Pro", 20_000)
@@ -420,6 +653,15 @@ class ShopToolsTests(TestCase):
         self.assertEqual(folders(), ["b:canva", "b:other"])  # featured brands first by default
         self.store.save_settings({"brand_order": "other,canva"})
         self.assertEqual(folders(), ["b:other", "b:canva"])
+        # The web admin's folder design: Canva moved into a folder of the shop's own, set in one row with Khác.
+        self.store.save_settings({"folder_rows": '[["f1", "other"]]', "folder_names": '{"f1": "🔥 Hot", "other": "Khác nữa"}',
+                                  "folder_assign": json.dumps({OWN_PREFIX + "cv": "f1"})})
+        self.assertEqual(folders(), ["b:f1", "b:other"])
+        rows = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual([entry["text"] for entry in rows[0]], ["🔥 Hot", "📦 Khác nữa"])
+        self.click("b:f1")
+        self.assertIn("Canva Pro", str(self.api.sent("editMessageText")[-1]["reply_markup"]))
+        self.assertIn("🔥 Hot", self.api.sent("editMessageText")[-1]["text"])
 
     def test_new_own_stock_is_announced_once(self):
         self.store.upsert_product("nf", "Netflix riêng", 30_000)
@@ -458,6 +700,11 @@ class ShopToolsTests(TestCase):
         self.assertEqual(self.api.sent("sendMessage")[-1]["chat_id"], 100)
         self.click("warranty")
         menu = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual([row[0]["callback_data"] for row in menu], ["wm:report", "wm:email", "wm:history"])
+        self.click("wm:history")
+        self.assertIn("Bạn chưa có yêu cầu bảo hành nào.", self.api.sent("sendMessage")[-1]["text"])
+        self.click("wm:report")
+        menu = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
         self.assertEqual(menu[0][0]["callback_data"], f"wq:{order['code']}")
         self.click(f"wq:{order['code']}")
         self.assertIn("Mô tả lỗi", self.api.sent("sendMessage")[-1]["text"])
@@ -483,6 +730,154 @@ class ShopToolsTests(TestCase):
         self.assertIn("Tài khoản mới: &lt;b&gt;abc&lt;/b&gt;", reply["text"])
         self.assertFalse(self.bot.process_warranty_notices())
 
+    def said(self):
+        return self.api.sent("sendMessage")[-1]["text"]
+
+    def deliver(self, delivery, buyer=200, *, quantity=1, email=None):
+        order = self.paid_order(buyer)
+        self.orders.finish(self.orders.next_job(), Fulfillment("fulfilled", delivery, f"P-{order['code']}"))
+        data = {"quantity": quantity, **({"customer_email": email} if email else {})}
+        with self.store.db as db:
+            db.execute("UPDATE bank_orders SET quantity=?, purchase_data=? WHERE code=?", (quantity, json.dumps(data), order["code"]))
+        return order["code"]
+
+    def test_accounts_sent_for_warranty_are_matched_to_the_buyers_own_orders(self):
+        first = self.deliver("2232448462|pw|x\nacc.two@example.com|pw", quantity=2)
+        second = self.deliver("Email: Third@Example.com\nPass: pw")
+        self.deliver("stranger@example.com|pw", buyer=201)
+        requests = lambda: {row["order_code"]: row["note"] for row in self.store.db.execute("SELECT * FROM warranty_requests")}
+
+        self.click("wm:report")
+        self.message("\n".join(f"user{number}|pw" for number in range(21)))
+        self.assertIn("tối đa 20", self.said())
+        self.message("stranger@example.com|pw\n22324|pw\nwo@example.com|pw")  # not the buyer's, and only parts of a name
+        self.assertIn("Không tìm thấy trong các đơn đã giao của bạn: stranger@example.com, 22324, wo@example.com", self.said())
+        self.message("2232448462 | pw | khác\nACC.TWO@example.com\nthird@example.com | pw\nnobody | pw")  # the question is still open
+        self.assertIn("Đã tìm thấy 3 tài khoản", self.said())
+        self.assertIn("nobody", self.said())
+        self.assertEqual(requests(), {})
+        self.message("Sai mật khẩu")
+        self.assertEqual(requests(), {first: "Tài khoản: 2232448462, ACC.TWO@example.com\nSai mật khẩu",
+                                      second: "Tài khoản: third@example.com\nSai mật khẩu"})
+        alerts = [call for call in self.api.sent("sendMessage") if call["chat_id"] == 100 and "bảo hành" in call["text"]]
+        self.assertEqual(len(alerts), 1)  # one alert however many orders
+        self.assertIn(second, alerts[0]["text"])
+        self.assertNotIn("| pw", alerts[0]["text"])
+        self.click("wm:report")
+        self.message("2232448462")
+        self.assertIn(f"Đơn đang có yêu cầu bảo hành chờ xử lý: {first}", self.said())
+        self.message("/shop")  # another command leaves the questions
+        self.message("2232448462")
+        self.assertNotIn("bảo hành chờ xử lý", self.said())
+        self.click("wm:history")
+        self.assertIn("Đang chờ xử lý", self.said())
+        self.assertIn(f"/orders {first}", self.said())
+
+    def test_an_order_number_lets_the_buyer_choose_the_broken_account(self):
+        order = self.deliver("a1111|pw\nb2222|pw", quantity=2)
+        self.click("wm:report")
+        self.message(order.lower())
+        rows = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual([(row[0]["text"], row[0]["callback_data"]) for row in rows],
+                         [("a1111", f"wa:{order}:0"), ("b2222", f"wa:{order}:1"), ("Cả đơn", f"wa:{order}:all")])
+        self.click(f"wa:{order}:1", buyer=201)
+        self.assertIn("Chỉ đơn đã giao", self.said())  # somebody else's order
+        self.click(f"wa:{order}:1")
+        self.message("Bị khóa")
+        self.assertEqual(self.store.warranties(200)[0]["note"], "Tài khoản: b2222\nBị khóa")
+
+    def test_a_slot_email_is_changed_through_a_warranty_request(self):
+        order = self.deliver("Đã thêm vào slot", email="old@example.com")
+        self.click("wm:email")
+        self.message("other@example.com")
+        self.assertIn("Không tìm thấy", self.said())
+        self.message("Old@Example.com")
+        self.assertIn(f"(đơn {order})", self.said())
+        for wrong in ("không phải email", "OLD@example.com"):
+            self.message(wrong)
+            self.assertIn("Email mới chưa đúng", self.said())
+        self.message("new@example.com")
+        request = self.store.warranties(200)[0]
+        self.assertEqual((request["order_code"], request["note"]), (order, "Đổi email slot: Old@Example.com → new@example.com"))
+        self.assertTrue(self.store.resolve_warranty(request["code"], "Đã đổi email"))
+        self.click("wm:history")
+        self.assertIn("Đã xử lý: Đã đổi email", self.said())
+        self.click("wm:email")
+        self.message("new@example.com")  # the slot is now known by its new email
+        self.assertIn(f"(đơn {order})", self.said())
+
+    def test_a_slot_is_bought_for_several_emails_all_or_none(self):
+        self.product = replace(self.product, group="slot", available=None, purchase_requirements={"customerEmail": True})
+        deposit = self.orders.create_topup(200, 100_000)
+        self.orders.record_topup(deposit["code"], ("slots", 100_000, deposit["created"]))
+        reference = source_ref(self.product.product_id)
+
+        def choose(emails):
+            self.click(f"si:{reference}")
+            self.message(emails)
+            return self.api.sent("sendMessage")[-1]
+        self.assertIn("Email chưa đúng: sai@", choose("a@example.com\nsai@")["text"])
+        self.assertIn("từ 1 đến 20 slot", choose("\n".join(f"u{n}@example.com" for n in range(21)))["text"])
+        single = choose("a@example.com")["reply_markup"]["inline_keyboard"]
+        self.assertEqual([row[0]["callback_data"][:3] for row in single], ["pb:", "pw:", "sq:"])
+        three = choose("a@example.com\nb@example.com\nc@example.com")  # 120.000 with 100.000 in the wallet
+        self.assertIn("120.000 ₫", three["text"])
+        rows = three["reply_markup"]["inline_keyboard"]
+        self.assertEqual([row[0]["callback_data"].partition(":")[0] for row in rows], ["pw", "topup", "sq"])
+        self.click(rows[0][0]["callback_data"], message_id=70)
+        self.assertIn("cần nạp thêm 20.000 ₫", self.said())
+        self.assertEqual((self.orders.balance(200), len(self.orders.history(200))), (100_000, 0))  # none of the three
+        two = choose("a@example.com, B@example.com\nb@example.com")["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.click(two, message_id=71)
+        self.assertIn("Đã tạo 2 đơn", self.said())
+        self.click(two, message_id=71)  # a second tap shows the order instead of buying again
+        self.click(two.replace("pw:", "pb:"), message_id=72)  # a forged bank button cannot pay two orders with one transfer
+        self.assertFalse(self.api.sent("sendPhoto"))
+        self.assertEqual(self.orders.balance(200), 20_000)
+        self.assertEqual(sorted(json.loads(row["purchase_data"])["customer_email"] for row in self.orders.history(200)),
+                         ["a@example.com", "b@example.com"])
+
+    def test_history_lists_orders_and_topups_and_exports_them(self):
+        deposit = self.orders.create_topup(200, 70_000)
+        self.orders.record_topup(deposit["code"], ("history", 70_000, deposit["created"]))
+        order = self.deliver("=cmd|' /C calc'!A0\nb2222|<pw>", quantity=2)
+        self.deliver("stranger|pw", buyer=201)
+        self.message("/orders")
+        rows = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertCountEqual([row[0]["callback_data"] for row in rows], [f"bo:{order}", f"wt:{deposit['code']}", "xls"])
+        self.assertIn("40.000 ₫", str(rows))
+        self.click(f"bo:{order}")
+        card = self.api.sent("sendMessage")[-1]
+        self.assertIn("Số lượng: 2\n💵 Thành tiền: 40.000 ₫\n📌 Trạng thái: ✅ Đã giao", card["text"])
+        self.assertIn("2. b2222|&lt;pw&gt;</code></pre>", card["text"])
+        self.assertEqual(card["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"], "=cmd|' /C calc'!A0\nb2222|<pw>")
+        self.click(f"bo:{order}", buyer=201)
+        self.assertIn("Không tìm thấy", self.said())
+
+        self.click("xls")
+        sent = self.api.sent("sendDocument")[-1]
+        self.assertEqual((sent["chat_id"], sent["file_name"]), (200, "lich-su-mua-hang.xlsx"))
+        with ZipFile(BytesIO(sent["document"])) as archive:
+            for name in archive.namelist():
+                ElementTree.fromstring(archive.read(name))  # every part is well formed
+            sheet = archive.read("xl/worksheets/sheet1.xml").decode()
+        self.assertEqual(sheet.count("<row>"), 3)  # the heading, the order and the top-up
+        self.assertIn("=cmd|", sheet)
+        self.assertNotIn("<f>", sheet)  # kept as text, never a formula
+        self.assertNotIn("stranger", sheet)
+
+        self.click("wm:report")
+        self.message("2. b2222|<pw>")  # an account copied with its number from the order's details
+        self.assertIn("Đã tìm thấy 1 tài khoản: b2222", self.said())
+
+    def test_profile_shows_the_name_and_the_money_spent(self):
+        self.deliver("a1111|pw")
+        refunded = self.deliver("b2222|pw")
+        self.orders.refund_warranty(self.store.create_warranty(refunded, 200, "Lỗi"), "Hoàn")
+        self.bot.callback({"id": "c", "from": {"id": 200, "first_name": "An", "username": "an_example"}, "data": "profile",
+                           "message": {"chat": {"id": 200, "type": "private"}, "message_id": 12}})
+        self.assertIn("Tên: @an_example\nTổng đã giao dịch: 40.000 ₫", self.api.sent("editMessageText")[-1]["text"])
+
     def test_broadcast_reaches_each_unblocked_customer_once_and_can_be_unpinned(self):
         api = ReplyingTelegram(refuse={201})
         self.bot.api = api
@@ -506,6 +901,50 @@ class ShopToolsTests(TestCase):
         self.assertEqual([params["chat_id"] for params in api.sent("unpinChatMessage")], [200, 203])
         self.assertEqual(self.store.db.execute("SELECT state FROM broadcasts").fetchone()[0], "unpinned")
         self.assertFalse(self.store.request_unpin(job))
+
+    def test_an_admin_named_by_username_counts_once_they_write_to_the_bot(self):
+        with patch("app.config.read_config", return_value={"BOT_TOKEN": "1:abc", "ADMIN_IDS": "100, @Boss_Admin"}):
+            settings = Settings.load()
+        self.assertEqual((settings.admin_ids, settings.admin_usernames), (frozenset({100}), frozenset({"boss_admin"})))
+        with patch("app.config.read_config", return_value={"BOT_TOKEN": "1:abc", "ADMIN_IDS": "@x"}), self.assertRaises(ValueError):
+            Settings.load()
+        self.assertEqual(self.bot.with_admins(settings).admin_ids, frozenset({100}))
+        self.store.remember_customer({"id": 777, "first_name": "Boss", "username": "boss_admin"})
+        self.assertEqual(self.bot.with_admins(settings).admin_ids, frozenset({100, 777}))
+        # a username another account took later belongs to whoever was seen last
+        self.store.db.execute("UPDATE bot_customers SET seen=1 WHERE user_id=777")
+        self.store.remember_customer({"id": 778, "first_name": "New", "username": "Boss_Admin"})
+        self.assertEqual(self.bot.with_admins(settings).admin_ids, frozenset({100, 778}))
+        self.assertEqual(settings.support_username, "Boss_Admin")  # the Support button names the admin as typed
+        with patch("app.config.read_config", return_value={"BOT_TOKEN": "1:abc", "ADMIN_IDS": "778"}):
+            by_id = Settings.load()
+        self.assertEqual((by_id.support_username, self.bot.with_admins(by_id).support_username), ("", "Boss_Admin"))
+
+    def test_icons_show_when_any_admin_has_premium(self):
+        premium = {2: True}
+        api = SimpleNamespace(call=lambda method, chat_id, user_id: {"user": {"is_premium": premium.get(user_id, False)}})
+        self.assertTrue(can_use_button_logos(api, {}, {1, 2}))
+        self.assertFalse(can_use_button_logos(api, {}, {1, 3}))
+        self.assertFalse(can_use_button_logos(api, {}, set()))
+        self.assertTrue(can_use_button_logos(api, {"active_usernames": ["a", "b"]}, set()))
+
+    def test_each_bot_broadcasts_to_the_customers_who_chat_with_it(self):
+        api = ReplyingTelegram()
+        self.bot.api = api
+        self.store.remember_customer({"id": 200, "first_name": "Khách VN"})
+        self.store.remember_customer({"id": 201, "first_name": "Global"}, GLOBAL_BOT)
+        self.store.remember_customer({"id": 202, "first_name": "Cả hai"})
+        self.store.remember_customer({"id": 202, "first_name": "Cả hai"}, GLOBAL_BOT)
+        self.store.set_language(202, "en")  # a customer who chose English gets the translation
+        self.store.create_broadcast("Xin chào", text_en="Hi")
+        self.store.create_broadcast("Hello", bot=GLOBAL_BOT)
+        while self.bot.process_broadcast():
+            pass
+        self.assertEqual([(params["chat_id"], params["text"]) for params in api.sent("sendMessage")], [(200, "Xin chào"), (202, "Hi")])
+        self.bot.settings = replace(self.bot.settings, region="global")  # the Global bot sends only its own
+        while self.bot.process_broadcast():
+            pass
+        self.assertEqual([(params["chat_id"], params["text"]) for params in api.sent("sendMessage")][2:], [(201, "Hello"), (202, "Hello")])
 
     def test_broadcast_waits_when_telegram_asks_to_slow_down(self):
         api = ReplyingTelegram()

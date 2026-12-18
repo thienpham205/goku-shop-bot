@@ -108,6 +108,16 @@ class WalletTests(TestCase):
         self.assertEqual(self.orders.get(order["code"], 200)["state"], "fulfilled")
         self.assertEqual(self.orders.notice()["code"], order["code"])
 
+    def test_shop_hands_over_a_review_order(self):
+        order = self.orders.create(200, self.product)
+        self.orders.record_transfer(order["code"], ("verified-transfer", 40_000, order["created"]))
+        self.orders.finish(self.orders.next_job(), Fulfillment("review", provider_code="SOURCE123"))  # taken, no accounts
+        self.assertEqual(self.orders.get(order["code"], 200)["state"], "review")
+        self.assertTrue(self.orders.complete_manual(order["code"], "acc|pw"))
+        self.assertFalse(self.orders.complete_manual(order["code"], "lần hai"))
+        self.assertEqual(self.orders.get(order["code"], 200)["delivery"], "acc|pw")
+        self.assertEqual(self.orders.notice()["code"], order["code"])
+
     @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
     def test_ggpay_public_flow_uses_selected_quantity_in_both_payment_methods(self, fetch):
         self.product = replace(self.product, product_id=GGPAY_PRODUCT_ID, amount="200000", available=5)
@@ -126,9 +136,11 @@ class WalletTests(TestCase):
 
         with patch.object(self.bot, "send", side_effect=send):
             self.click(f"si:{ref}:sl:t:0:0:all")
-            prompt = self.api.sent("sendMessage")[-1]
-            self.assertTrue(prompt["reply_markup"]["force_reply"])
-            self.assertIn("từ 1 đến 5", prompt["text"])
+            card = self.api.sent("editMessageText")[-1]
+            self.assertIn("nhập số lượng muốn mua (1-5)", card["text"])
+            self.assertEqual([entry["text"] for entry in card["reply_markup"]["inline_keyboard"][0]], ["1", "2", "3", "5"])
+            self.message("bao giờ có hàng")  # not an answer to the card
+            self.assertIn("/shop", self.api.sent("sendMessage")[-1]["text"])
             self.message("6")
             self.assertIn("Nhập một số nguyên từ 1 đến 5", self.api.sent("sendMessage")[-1]["text"])
             self.message("3")
@@ -224,12 +236,11 @@ class WalletTests(TestCase):
                                purchase_requirements={"quantityFixed": 1, "customerEmail": True})
         ref = source_ref(self.product.product_id)
         self.bot.source_detail(200, ref)
-        card = self.api.sent("sendMessage")[-1]
-        self.assertIn("∞", card["text"])
-        bank, wallet, *_ = card["reply_markup"]["inline_keyboard"]
-        self.assertEqual(wallet[0]["callback_data"], f"wc:{ref}:40000")
+        card, prompt = self.api.sent("sendMessage")[-2:]
+        self.assertIn("∞ slot", card["text"])
+        self.assertIn("mỗi dòng 1 email", prompt["text"])
         with patch.object(self.bot, "send", return_value={"message_id": 41}):
-            self.click(bank[0]["callback_data"])
+            self.click(f"qp:{ref}:40000")
         self.assertFalse(self.orders.history(200))
         self.purchase_reply("buyer@example.test", 41)
         confirm = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]
@@ -299,18 +310,20 @@ class WalletTests(TestCase):
             self.assertEqual(reopened.language(200), "en")
             self.assertEqual(reopened.language(201), "vi")
         self.message("/shop")
-        self.assertIn("products", self.api.sent("sendMessage")[-1]["text"])
+        self.assertIn("Choose a product", self.api.sent("sendMessage")[-1]["text"])
         self.assertNotIn("Canboso", self.api.sent("sendMessage")[-1]["text"])
         self.bot.source_detail(200, source_ref(self.product.product_id), message_id=19)
         card = self.api.sent("editMessageText")[-1]
-        self.assertIn("Price: 40.000 ₫ · In stock: 3", card["text"])
-        bank, wallet, *_ = card["reply_markup"]["inline_keyboard"]
-        self.assertIn("Buy with wallet", wallet[0]["text"])
-        self.click(wallet[0]["callback_data"], message_id=19)
-        self.assertIn("Wallet balance", self.api.sent("sendMessage")[-1]["text"])
-        self.click(bank[0]["callback_data"], message_id=19)
+        self.assertIn("Price: 40.000 ₫\n➕ In stock: 3 account(s)\n📊 Sold: 0", card["text"])
+        self.click(card["reply_markup"]["inline_keyboard"][0][0]["callback_data"], message_id=19)
+        summary = self.api.sent("sendMessage")[-1]
+        self.assertIn("Wallet balance", summary["text"])
+        self.click(summary["reply_markup"]["inline_keyboard"][0][0]["callback_data"], message_id=20)
         self.assertIn("Transfer reference", self.api.sent("sendPhoto")[-1]["caption"])
         self.message("/orders")
+        history = self.api.sent("sendMessage")[-1]
+        self.assertIn("ORDER HISTORY", history["text"])
+        self.click(history["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
         self.assertIn("Awaiting bank transfer", self.api.sent("sendMessage")[-1]["text"])
         self.click("lang:vi")
         self.message("/vi")
@@ -341,7 +354,7 @@ class WalletTests(TestCase):
     @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
     def test_wallet_topup_from_telegram_prompt_polls_and_credits_once(self, fetch):
         self.message("/vi")
-        self.assertEqual(self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]["text"], "Nạp tiền")
+        self.assertEqual(self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]["text"], "➕ Nạp tiền")
         self.click("topup")
         self.assertTrue(self.api.sent("sendMessage")[-1]["reply_markup"]["force_reply"])
         self.message("50.500")
@@ -450,10 +463,10 @@ class WalletTests(TestCase):
         self.bot.source_detail(200, source_ref(self.product.product_id), message_id=12)
         card = self.api.sent("editMessageText")[-1]
         self.assertIn("Giá: 40.000 ₫", card["text"])
-        bank_row, wallet_row, *_ = card["reply_markup"]["inline_keyboard"]
-        self.assertIn("Mua qua ví", wallet_row[0]["text"])
-        bank = bank_row[0]["callback_data"]
-        self.click(wallet_row[0]["callback_data"])
+        # priced buttons of cards sent before quantities were asked still buy one
+        reference = source_ref(self.product.product_id)
+        bank = f"qp:{reference}:40000"
+        self.click(f"wc:{reference}:40000")
         self.assertEqual(self.orders.balance(200), 50_000)
         preview = self.api.sent("sendMessage")[-1]
         confirm = preview["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
@@ -530,7 +543,7 @@ class WalletTests(TestCase):
                 reference TEXT NOT NULL, delta INTEGER NOT NULL, created INTEGER NOT NULL,
                 UNIQUE(kind, reference)
             );
-            INSERT INTO wallet_ledger SELECT * FROM temporary_ledger;
+            INSERT INTO wallet_ledger SELECT id, buyer, kind, reference, delta, created FROM temporary_ledger;
             DROP TABLE temporary_ledger;
         """)
         updated = BankOrders(self.store)

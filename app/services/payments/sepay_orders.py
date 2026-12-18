@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 from app.services.payments.binance import BINANCE_CHANNELS, USDT_UNIT
 from app.services.payments.sepay import TOPUP_CODE, SepayError
 from app.services.supplier import (
-    AWAITING_SUPPLIER_FUNDS, MARKET_PREFIX, OWN_PREFIX, purchase_parameters, sale_cost, source_ref,
+    AWAITING_SUPPLIER_FUNDS, MARKET_PREFIX, OWN_PREFIX, purchase_fields, purchase_parameters, sale_cost, source_ref,
 )
 
 # A QR or crypto quote is cancelled after this; later transfers are still matched for review.
@@ -47,13 +47,44 @@ class SupplierFundsUnavailable(Exception):
     pass
 
 
+def promotions(offer):
+    """The shop's quantity promotions of a product: {"kind": "bonus"|"percent"|"price", "min": units, ...}."""
+    try:
+        tiers = json.loads(offer["promotions"] or "[]") if offer else []
+    except (KeyError, IndexError, ValueError):
+        return []
+    return tiers if isinstance(tiers, list) else []
+
+
+def best_tier(tiers, kind, quantity):
+    """Of one kind of promotion only the tier with the highest minimum the quantity reaches applies."""
+    eligible = [tier for tier in tiers if tier.get("kind") == kind and tier.get("min", 0) <= quantity]
+    return max(eligible, key=lambda tier: tier["min"], default=None)
+
+
+def discounted(tiers, quantity, total, tier_total):
+    """The lowest of the price, its percent discount and its price per unit tier; tier_total prices a price tier."""
+    if tier := best_tier(tiers, "percent", quantity):
+        total = min(total, -(-total * (100 - tier["percent"]) // 100))
+    if tier := best_tier(tiers, "price", quantity):
+        total = min(total, tier_total(tier))
+    return total
+
+
 def shop_price(product, offer, quantity=None, ctv=False):
-    """What the bot charges: the shop's price per unit when it set one (its CTV price for a CTV), else the source price."""
+    """What the bot charges: the shop's price per unit when it set one (its CTV price for a CTV), else the source price,
+    lowered by the shop's quantity promotions."""
     price = sale_cost(product, quantity=quantity)
+    if price is None:
+        return None
+    count = quantity or product.purchase_requirements.get("quantityFixed", 1)
     unit = offer and (ctv and offer["ctv_price"] or offer["sale_price"])
-    if price is None or not unit:
-        return price
-    return unit * (quantity or product.purchase_requirements.get("quantityFixed", 1))
+    return discounted(promotions(offer), count, unit * count if unit else price, lambda tier: tier["price"] * count)
+
+
+def usdt_cents(amount, rate):
+    """A VND amount in USDT cents at the shop's rate, rounded up so the shop never sells below its VND price."""
+    return -(-amount * 100 // rate) if amount is not None and rate > 0 else None
 
 
 def source_cost(product, quantity=None):
@@ -76,9 +107,12 @@ WALLET_LEDGER = """
 
 
 class BankOrders:
-    def __init__(self, store):
+    def __init__(self, store, currency="vnd", rate=0):
+        """currency is what this bot sells in: "vnd", or "usdt" (in cents, bought at `rate` VND per USDT)."""
         self.db = store.db
         self.transaction = store.transaction
+        self.currency = currency
+        self.rate = rate
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS bank_offers (
                 product_id TEXT PRIMARY KEY,
@@ -144,9 +178,13 @@ class BankOrders:
                 self.db.execute("INSERT INTO wallet_ledger SELECT * FROM wallet_ledger_legacy")
                 self.db.execute("DROP TABLE wallet_ledger_legacy")
             self.db.execute("CREATE INDEX IF NOT EXISTS wallet_ledger_buyer ON wallet_ledger(buyer, id)")
+            # A Global bot keeps its customers' wallets in USDT cents, beside the VND wallets of the same shop.
+            if "currency" not in {row["name"] for row in self.db.execute("PRAGMA table_info(wallet_ledger)")}:
+                self.db.execute("ALTER TABLE wallet_ledger ADD COLUMN currency TEXT NOT NULL DEFAULT 'vnd'")
             topup_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(wallet_topups)")}
             for column, definition in (("channel", "TEXT NOT NULL DEFAULT 'sepay'"), ("crypto_units", "INTEGER"),
-                                       ("receiver", "TEXT"), ("vnd_per_usdt", "INTEGER")):
+                                       ("receiver", "TEXT"), ("vnd_per_usdt", "INTEGER"),
+                                       ("currency", "TEXT NOT NULL DEFAULT 'vnd'"), ("reference", "TEXT")):
                 if column not in topup_columns:
                     self.db.execute(f"ALTER TABLE wallet_topups ADD COLUMN {column} {definition}")
             self.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS wallet_topups_crypto_quote
@@ -158,6 +196,10 @@ class BankOrders:
                 self.db.execute("""ALTER TABLE bank_orders ADD COLUMN purchase_data TEXT NOT NULL DEFAULT '{"quantity":1}'""")
             if "cancel_requested" not in order_columns:
                 self.db.execute("ALTER TABLE bank_orders ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
+            if "currency" not in order_columns:
+                # amount stays in VND for the shop's books; charged is what the buyer paid in the order's currency.
+                self.db.execute("ALTER TABLE bank_orders ADD COLUMN currency TEXT NOT NULL DEFAULT 'vnd'")
+                self.db.execute("ALTER TABLE bank_orders ADD COLUMN charged INTEGER")
             offer_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(bank_offers)")}
             if "featured" not in offer_columns:
                 # 0 is not featured; otherwise the time it was featured, which orders the featured list.
@@ -167,6 +209,13 @@ class BankOrders:
                 self.db.execute("ALTER TABLE bank_offers ADD COLUMN sale_price INTEGER CHECK(sale_price > 0)")
             if "ctv_price" not in offer_columns:
                 self.db.execute("ALTER TABLE bank_offers ADD COLUMN ctv_price INTEGER CHECK(ctv_price > 0)")
+            if "usdt_price" not in offer_columns:
+                # USDT cents per unit on the Global bot; NULL converts the VND price at the shop's rate.
+                self.db.execute("ALTER TABLE bank_offers ADD COLUMN usdt_price INTEGER CHECK(usdt_price > 0)")
+            if "promotions" not in offer_columns:
+                self.db.execute("ALTER TABLE bank_offers ADD COLUMN promotions TEXT")  # JSON, see promotions()
+            if "delivered_at" not in order_columns:
+                self.db.execute("ALTER TABLE bank_orders ADD COLUMN delivered_at INTEGER")  # when it became fulfilled
             if "received_amount" not in order_columns:
                 self.db.execute("ALTER TABLE bank_orders ADD COLUMN received_amount INTEGER")
                 self.db.execute("""
@@ -197,33 +246,73 @@ class BankOrders:
                 ))
                 self.db.execute("DROP TABLE bank_checkouts_legacy")
 
-    def offer(self, product_id):
-        return self.db.execute("SELECT * FROM bank_offers WHERE product_id=?", (product_id,)).fetchone()
+    def offer(self, product_id, buyer=None):
+        """The shop's terms for a product; for a buyer the shop took off its promotions, without them."""
+        offer = self.db.execute("SELECT * FROM bank_offers WHERE product_id=?", (product_id,)).fetchone()
+        if offer is not None and buyer is not None and self.db.execute(
+                "SELECT 1 FROM bot_customers WHERE user_id=? AND NOT promo", (buyer,)).fetchone():
+            return dict(zip(offer.keys(), offer)) | {"promotions": None}
+        return offer
 
     def offers(self):
         return {row["product_id"]: row for row in self.db.execute("SELECT * FROM bank_offers")}
 
-    def save_offer(self, product_id, price, stock_limit, featured=None, sale_price=None, ctv_price="keep"):
-        """ctv_price stays as stored unless given (None clears it)."""
+    def save_offer(self, product_id, price, stock_limit, featured=None, sale_price=None, ctv_price="keep", usdt_price="keep"):
+        """ctv_price and usdt_price (USDT cents) stay as stored unless given (None clears them)."""
         now = int(time())
-        keep = ctv_price == "keep"
+        keep, keep_usdt = ctv_price == "keep", usdt_price == "keep"
         with self.db:
             self.db.execute("""
-                INSERT INTO bank_offers(product_id, price, stock_limit, featured, sale_price, ctv_price) VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO bank_offers(product_id, price, stock_limit, featured, sale_price, ctv_price, usdt_price)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(product_id) DO UPDATE SET price=excluded.price, stock_limit=excluded.stock_limit,
                     sale_price=excluded.sale_price,
                     ctv_price=CASE WHEN ? THEN bank_offers.ctv_price ELSE excluded.ctv_price END,
+                    usdt_price=CASE WHEN ? THEN bank_offers.usdt_price ELSE excluded.usdt_price END,
                     featured=CASE WHEN ? IS NULL THEN bank_offers.featured WHEN ? = 0 THEN 0
                                   WHEN bank_offers.featured > 0 THEN bank_offers.featured ELSE ? END
             """, (product_id, price, stock_limit, now if featured else 0, sale_price, None if keep else ctv_price,
-                  keep, featured, int(bool(featured)), now))
+                  None if keep_usdt else usdt_price, keep, keep_usdt, featured, int(bool(featured)), now))
+
+    def save_promotions(self, product_id, price, tiers):
+        """Replace a product's quantity promotions; price records the source price when the product has no offer yet."""
+        with self.db:
+            self.db.execute("""
+                INSERT INTO bank_offers(product_id, price, promotions) VALUES (?, ?, ?)
+                ON CONFLICT(product_id) DO UPDATE SET promotions=excluded.promotions
+            """, (product_id, price, json.dumps(tiers, separators=(",", ":")) if tiers else None))
+
+    def bonus(self, product, quantity, offer):
+        """Extra units a bonus promotion gives for a quantity, as many as the stock still covers."""
+        quantity = quantity or product.purchase_requirements.get("quantityFixed", 1)
+        tier = best_tier(promotions(offer), "bonus", quantity)
+        if not tier or "customer_accounts" in purchase_fields(product):
+            return 0
+        extra = min(tier["bonus"], self.remaining(product, offer) - quantity)
+        return extra if extra > 0 and sale_cost(product, quantity=quantity + extra) is not None else 0
 
     def is_ctv(self, buyer):
         row = self.db.execute("SELECT ctv FROM bot_customers WHERE user_id=?", (buyer,)).fetchone()
         return bool(row and row[0])
 
     def price(self, product, quantity=None, buyer=None):
-        return shop_price(product, self.offer(product.product_id), quantity, buyer is not None and self.is_ctv(buyer))
+        """What this bot charges, in its currency."""
+        offer = self.offer(product.product_id, buyer)
+        ctv = buyer is not None and self.is_ctv(buyer)
+        amount = shop_price(product, offer, quantity, ctv)
+        if self.currency == "vnd" or amount is None:
+            return amount
+        if self.rate <= 0:
+            return None  # without a rate the shop's books could not count the sale
+        if offer and offer["usdt_price"] and not (ctv and offer["ctv_price"]):
+            count = quantity or product.purchase_requirements.get("quantityFixed", 1)
+            return discounted(promotions(offer), count, offer["usdt_price"] * count,
+                              lambda tier: tier["usdt"] * count if tier.get("usdt") else usdt_cents(tier["price"] * count, self.rate))
+        return usdt_cents(amount, self.rate)
+
+    def in_vnd(self, amount):
+        """An amount of this bot's currency in VND, for the shop's books."""
+        return amount if self.currency == "vnd" else amount * self.rate // 100
 
     def refer(self, buyer, referrer):
         """Remember who invited a customer who has not ordered yet; only the first inviter counts."""
@@ -234,9 +323,10 @@ class BankOrders:
                 AND NOT EXISTS (SELECT 1 FROM bank_orders WHERE buyer=?)
             """, (referrer, int(time()), buyer, referrer, referrer, buyer)).rowcount == 1
 
-    def reward_referrals(self, percent):
-        """Credit inviters a share of each invited customer's first delivered order, once; returns what was paid."""
-        if not percent:
+    def reward_referrals(self, percent, amount=0):
+        """Credit inviters a fixed amount (VND) or a share of each invited customer's first delivered order, once;
+        returns what was paid."""
+        if not percent and not amount:
             return []
         now = int(time())
         paid = []
@@ -249,18 +339,18 @@ class BankOrders:
                 AND NOT EXISTS (SELECT 1 FROM wallet_ledger WHERE kind='bonus' AND reference='REF-'||c.user_id)
             """).fetchall()
             for row in rows:
-                reward = row["amount"] * percent // 100
+                reward = amount or row["amount"] * percent // 100
                 if reward > 0:
                     self.db.execute("INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'bonus',?,?,?)",
                                     (row["referrer"], f"REF-{row['buyer']}", reward, now))
                     paid.append((row["referrer"], row["buyer"], reward))
         return paid
 
-    def topup_bonus(self, credit, now):
-        """Promotion on wallet top-ups: percent of the credit for top-ups of at least the minimum, until the end date."""
+    def topup_bonus(self, credit, now, worth=None):
+        """Promotion on wallet top-ups: percent of the credit for top-ups worth at least the minimum (VND), until the end date."""
         values = dict(self.db.execute("SELECT key, value FROM shop_settings WHERE key GLOB 'topup_bonus_*'").fetchall())
         percent, minimum, until = (int(values.get(key) or 0) for key in ("topup_bonus_percent", "topup_bonus_min", "topup_bonus_until"))
-        if percent and credit >= minimum and (not until or now <= until):
+        if percent and (credit if worth is None else worth) >= minimum and (not until or now <= until):
             return credit * percent // 100
         return 0
 
@@ -272,10 +362,12 @@ class BankOrders:
             """, (job["code"], job["attempts"])).rowcount == 1
 
     def complete_manual(self, code, delivery):
+        """The shop hands over a slot order, or a review one (e.g. the source delivered its accounts outside the API)."""
         with self.db:
             return self.db.execute("""
-                UPDATE bank_orders SET state='fulfilled', delivery=?, notified=0, checked_after=0 WHERE code=? AND state='manual'
-            """, (delivery, code)).rowcount == 1
+                UPDATE bank_orders SET state='fulfilled', delivery=?, notified=0, checked_after=0, delivered_at=?
+                WHERE code=? AND state IN ('manual','review')
+            """, (delivery, int(time()), code)).rowcount == 1
 
     def featured(self):
         return [row[0] for row in self.db.execute(
@@ -292,7 +384,8 @@ class BankOrders:
         now = int(time())
         with self.transaction():
             rows = self.db.execute(f"""
-                SELECT o.code, o.buyer, o.state, coalesce(-l.delta, o.received_amount) AS paid FROM bank_orders AS o
+                SELECT o.code, o.buyer, o.state, coalesce(-l.delta, o.received_amount) AS paid,
+                    coalesce(l.currency, 'vnd') AS currency FROM bank_orders AS o
                 LEFT JOIN wallet_ledger AS l ON l.kind='purchase' AND l.reference=o.code
                 WHERE o.cancel_requested=1 AND o.state IN ({CANCELLABLE_SQL})
             """).fetchall()
@@ -302,8 +395,8 @@ class BankOrders:
                         UPDATE bank_orders SET state='refunded', notified=0, checked_after=0 WHERE code=?
                     """, (row["code"],))
                     self.db.execute("""
-                        INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'refund',?,?,?)
-                    """, (row["buyer"], row["code"], row["paid"], now))
+                        INSERT INTO wallet_ledger(buyer,kind,reference,delta,created,currency) VALUES (?,'refund',?,?,?,?)
+                    """, (row["buyer"], row["code"], row["paid"], now, row["currency"]))
                 else:
                     # Unpaid: expire it, so a transfer that still arrives is refunded to the wallet.
                     self.db.execute("UPDATE bank_orders SET state='expired', checked_after=? WHERE code=?",
@@ -319,7 +412,8 @@ class BankOrders:
         now = int(time())
         with self.transaction():
             row = self.db.execute("""
-                SELECT o.code, o.buyer, coalesce(-l.delta, o.received_amount) AS paid FROM warranty_requests AS w
+                SELECT o.code, o.buyer, coalesce(-l.delta, o.received_amount) AS paid, coalesce(l.currency, 'vnd') AS currency
+                FROM warranty_requests AS w
                 JOIN bank_orders AS o ON o.code=w.order_code
                 LEFT JOIN wallet_ledger AS l ON l.kind='purchase' AND l.reference=o.code
                 WHERE w.code=? AND w.state='open' AND o.state='fulfilled'
@@ -329,8 +423,8 @@ class BankOrders:
                 return None
             # notified stays as it is: the warranty reply tells the buyer, not a second order notice
             self.db.execute("UPDATE bank_orders SET state='refunded' WHERE code=?", (row["code"],))
-            self.db.execute("INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'refund',?,?,?)",
-                            (row["buyer"], row["code"], row["paid"], now))
+            self.db.execute("INSERT INTO wallet_ledger(buyer,kind,reference,delta,created,currency) VALUES (?,'refund',?,?,?,?)",
+                            (row["buyer"], row["code"], row["paid"], now, row["currency"]))
             self.db.execute("""
                 UPDATE warranty_requests SET state='resolved', outcome='refunded', reply=?, resolved=?, notified=0 WHERE code=?
             """, (reply, now, code))
@@ -412,10 +506,13 @@ class BankOrders:
             chosen = self.order_for_checkout(buyer, checkout_message, reference)
             if chosen:
                 return chosen
-            offer = self.offer(product.product_id)
+            offer = self.offer(product.product_id, buyer)
             amount = shop_price(product, offer, quantity, self.is_ctv(buyer))
             if params is None or amount is None or (expected_price is not None and amount != expected_price):
                 return None
+            if extra := self.bonus(product, quantity, offer):
+                params["quantity"] += extra
+                cost = source_cost(product, quantity=params["quantity"])
             details = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             existing = self.db.execute("""
                 SELECT * FROM bank_orders WHERE buyer=? AND product_id=? AND state='pending' AND created>?
@@ -455,14 +552,44 @@ class BankOrders:
             SELECT * FROM bank_orders WHERE buyer=? ORDER BY created DESC LIMIT 12
         """, (buyer,)).fetchall()
 
+    def delivered(self, buyer):
+        return self.db.execute("SELECT * FROM bank_orders WHERE buyer=? AND state='fulfilled' ORDER BY created DESC, rowid DESC",
+                               (buyer,)).fetchall()
+
+    def spent(self, buyer):
+        """What the buyer paid for orders not refunded, in this bot's currency."""
+        return self.db.execute(f"""
+            SELECT coalesce(sum(coalesce(charged, amount)), 0) FROM bank_orders WHERE buyer=? AND currency=?
+            AND state IN ('paid','sending','fulfilled','supplier_pending','{AWAITING_SUPPLIER_FUNDS}','manual')
+        """, (buyer, self.currency)).fetchone()[0]
+
+    def sold(self, product_id):
+        """How many units of a product this shop has sold."""
+        return self.db.execute(f"""
+            SELECT coalesce(sum(quantity), 0) FROM bank_orders WHERE product_id=?
+            AND state IN ('paid','sending','fulfilled','supplier_pending','{AWAITING_SUPPLIER_FUNDS}','manual')
+        """, (product_id,)).fetchone()[0]
+
+    def activity(self, buyer, limit=-1):
+        """The buyer's orders and credited top-ups, newest first; a top-up has no title. Amounts are in their currency."""
+        return self.db.execute("""
+            SELECT code, title, quantity, coalesce(charged, amount) AS paid, currency, state, created, delivery
+            FROM bank_orders WHERE buyer=? AND state<>'expired'
+            UNION ALL
+            SELECT code, NULL, 1, CASE WHEN currency='usdt' THEN crypto_units * 100 / ? WHEN channel='sepay'
+                   THEN coalesce(received_amount, amount) ELSE amount END, currency, state, created, NULL
+            FROM wallet_topups WHERE buyer=? AND state='credited'
+            ORDER BY created DESC LIMIT ?
+        """, (buyer, USDT_UNIT, buyer, limit)).fetchall()
+
     def balance(self, buyer):
-        return self.db.execute("SELECT coalesce(sum(delta),0) FROM wallet_ledger WHERE buyer=?",
-                               (buyer,)).fetchone()[0]
+        return self.db.execute("SELECT coalesce(sum(delta),0) FROM wallet_ledger WHERE buyer=? AND currency=?",
+                               (buyer, self.currency)).fetchone()[0]
 
     def wallet_history(self, buyer):
         return self.db.execute("""
-            SELECT kind, reference, delta FROM wallet_ledger WHERE buyer=? ORDER BY id DESC LIMIT 8
-        """, (buyer,)).fetchall()
+            SELECT kind, reference, delta FROM wallet_ledger WHERE buyer=? AND currency=? ORDER BY id DESC LIMIT 8
+        """, (buyer, self.currency)).fetchall()
 
     def withdrawal(self, code, buyer):
         return self.db.execute("SELECT * FROM wallet_withdrawals WHERE code=? AND buyer=?", (code, buyer)).fetchone()
@@ -525,6 +652,14 @@ class BankOrders:
                             (code,buyer,amount,now))
             return self.topup(code,buyer)
 
+    def set_topup_reference(self, code, buyer, reference):
+        """The Binance order ID or TxID a buyer gives for their crypto top-up: the next check looks for it at once."""
+        with self.transaction():
+            return self.db.execute("""
+                UPDATE wallet_topups SET reference=?, checked_after=0
+                WHERE code=? AND buyer=? AND state IN ('pending','expired') AND channel<>'sepay'
+            """, (reference, code, buyer)).rowcount
+
     def create_crypto_topup(self, buyer, requested_units, channel, receiver, rate):
         cent = USDT_UNIT // 100
         if (channel not in BINANCE_CHANNELS or not receiver or type(rate) is not int or rate < 1
@@ -554,9 +689,9 @@ class BankOrders:
                 return None
             code = "TMSW" + token_hex(6).upper()
             self.db.execute("""
-                INSERT INTO wallet_topups (code,buyer,amount,created,channel,crypto_units,receiver,vnd_per_usdt)
-                VALUES (?,?,?,?,?,?,?,?)
-            """, (code, buyer, amount, now, channel, units, receiver, rate))
+                INSERT INTO wallet_topups (code,buyer,amount,created,channel,crypto_units,receiver,vnd_per_usdt,currency)
+                VALUES (?,?,?,?,?,?,?,?,?)
+            """, (code, buyer, amount, now, channel, units, receiver, rate, self.currency))
             return self.topup(code, buyer)
 
     def order_for_checkout(self, buyer, checkout_message, reference):
@@ -574,35 +709,61 @@ class BankOrders:
 
     def create_wallet_order(self, buyer, product, price, checkout_message, *, inputs=None, quantity=None,
                             supplier_balance=None):
+        with self.transaction():
+            return self.add_wallet_order(buyer, product, price, checkout_message, inputs, quantity, supplier_balance)
+
+    def create_slot_orders(self, buyer, product, price, checkout_message, emails, supplier_balance=None):
+        """One order per email at `price` each, all of them or none. Returns (status, orders)."""
+        with self.transaction():
+            existing = self.order_for_checkout(buyer, checkout_message, source_ref(product.product_id))
+            if existing:
+                return "existing", [existing]
+            self.db.execute("SAVEPOINT slots")
+            orders = []
+            for email in emails:
+                status, order = self.add_wallet_order(buyer, product, price, None if orders else checkout_message,
+                                                      {"customer_email": email}, 1, supplier_balance)
+                if status != "created":
+                    self.db.execute("ROLLBACK TO slots")
+                    return status, []
+                orders.append(order)
+            return "created", orders
+
+    def add_wallet_order(self, buyer, product, price, checkout_message, inputs, quantity, supplier_balance):
+        """create_wallet_order inside the caller's transaction."""
         now = int(time())
         cost = source_cost(product, quantity=quantity)
         params = purchase_parameters(product, inputs or {}, quantity=quantity)
         reference = source_ref(product.product_id)
-        with self.transaction():
-            existing = self.order_for_checkout(buyer, checkout_message, reference)
-            if existing:
-                return ("existing", existing)
-            offer = self.offer(product.product_id)
-            if params is None or cost is None or price != shop_price(product, offer, quantity, self.is_ctv(buyer)):
-                return ("price", None)
-            if self.remaining(product, offer) < params["quantity"]:
-                return ("stock", None)
-            if self.balance(buyer) < price:
-                return ("balance", None)
-            if cost:
-                self.require_supplier_funds(supplier_balance, cost, now)
-            code = "TMS" + token_hex(6).upper()
-            details = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            self.db.execute("""
-                INSERT INTO bank_orders(code,buyer,product_id,title,amount,cost,created,state,paid_at,confirmed_at,quantity,purchase_data)
-                VALUES (?,?,?,?,?,?,?,'paid',?,?,?,?)
-            """, (code, buyer, product.product_id, product.name, price, cost, now, now, now, params["quantity"], details))
-            self.db.execute("""
-                INSERT INTO wallet_ledger(buyer,kind,reference,delta,created)
-                VALUES (?,'purchase',?,?,?)
-            """, (buyer,code,-price,now))
-            self.link_checkout(buyer, checkout_message, reference, code)
-            return ("created", self.get(code,buyer))
+        existing = self.order_for_checkout(buyer, checkout_message, reference)
+        if existing:
+            return ("existing", existing)
+        offer = self.offer(product.product_id, buyer)
+        if params is None or cost is None or price != self.price(product, quantity, buyer):
+            return ("price", None)
+        if extra := self.bonus(product, quantity, offer):
+            params["quantity"] += extra
+            cost = source_cost(product, quantity=params["quantity"])
+        if self.remaining(product, offer) < params["quantity"]:
+            return ("stock", None)
+        if self.balance(buyer) < price:
+            return ("balance", None)
+        if cost:
+            self.require_supplier_funds(supplier_balance, cost, now)
+        code = "TMS" + token_hex(6).upper()
+        details = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        self.db.execute("""
+            INSERT INTO bank_orders(code,buyer,product_id,title,amount,cost,created,state,paid_at,confirmed_at,quantity,
+                                    purchase_data,currency,charged)
+            VALUES (?,?,?,?,?,?,?,'paid',?,?,?,?,?,?)
+        """, (code, buyer, product.product_id, product.name, self.in_vnd(price), cost, now, now, now, params["quantity"],
+              details, self.currency, price))
+        self.db.execute("""
+            INSERT INTO wallet_ledger(buyer,kind,reference,delta,created,currency)
+            VALUES (?,'purchase',?,?,?,?)
+        """, (buyer,code,-price,now,self.currency))
+        self.link_checkout(buyer, checkout_message, reference, code)
+        return ("created", self.get(code,buyer))
 
     def next_job(self):
         now = int(time())
@@ -622,12 +783,12 @@ class BankOrders:
             due = self.db.execute("""
                 SELECT code, state, checked_after, created, 'order' AS kind, state='expired' AS late FROM bank_orders
                 WHERE (state IN ('pending','paid','sending','supplier_pending','awaiting_supplier_funds')
-                       OR (state='expired' AND created>?)) AND checked_after<=?
+                       OR (state='expired' AND created>?)) AND checked_after<=? AND currency=?
                 UNION ALL
                 SELECT code, state, checked_after, created, 'topup' AS kind, state='expired' AS late FROM wallet_topups
-                WHERE (state='pending' OR (state='expired' AND created>?)) AND checked_after<=?
+                WHERE (state='pending' OR (state='expired' AND created>?)) AND checked_after<=? AND currency=?
                 ORDER BY late, state, checked_after, created LIMIT 1
-            """, (now - RECONCILE_SECONDS, now, now - RECONCILE_SECONDS, now)).fetchone()
+            """, (now - RECONCILE_SECONDS, now, self.currency, now - RECONCILE_SECONDS, now, self.currency)).fetchone()
             if not due:
                 return None
             if due["kind"] == "topup":
@@ -698,17 +859,23 @@ class BankOrders:
             # amount received, a crypto transfer (matched by its exact amount) by its quoted VND value.
             row = self.db.execute("""
                 UPDATE wallet_topups SET state='credited', transaction_id=?, received_amount=?, checked_after=0
-                WHERE code=? AND state IN ('pending','expired') AND channel=? RETURNING buyer, amount, channel
+                WHERE code=? AND state IN ('pending','expired') AND channel=?
+                RETURNING buyer, amount, channel, currency, crypto_units
             """, (transaction_id,amount,code,channel)).fetchone()
             if row:
                 credit = amount if row["channel"] == "sepay" else row["amount"]
+                worth = credit
+                if row["currency"] == "usdt":
+                    # A Global wallet gets the USDT sent, not its VND value; the quote's VND value counts for the bonus.
+                    credit, worth = row["crypto_units"] * 100 // USDT_UNIT, row["amount"]
                 now = int(time())
                 self.db.execute("""
-                    INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'topup',?,?,?)
-                """, (row["buyer"],code,credit,now))
-                if bonus := self.topup_bonus(credit, now):
-                    self.db.execute("INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'bonus',?,?,?)",
-                                    (row["buyer"], f"{code}-BONUS", bonus, now))
+                    INSERT INTO wallet_ledger(buyer,kind,reference,delta,created,currency) VALUES (?,'topup',?,?,?,?)
+                """, (row["buyer"],code,credit,now,row["currency"]))
+                if bonus := self.topup_bonus(credit, now, worth):
+                    self.db.execute("""
+                        INSERT INTO wallet_ledger(buyer,kind,reference,delta,created,currency) VALUES (?,'bonus',?,?,?,?)
+                    """, (row["buyer"], f"{code}-BONUS", bonus, now, row["currency"]))
 
     def finish(self, job, result):
         state = {"rejected": "review", "queued": "paid"}.get(result.state, result.state)
@@ -718,7 +885,8 @@ class BankOrders:
             if result.state == "rejected":
                 # Refund what the buyer actually paid, from the wallet or by bank transfer.
                 paid = self.db.execute("""
-                    SELECT o.buyer, coalesce(-l.delta, o.received_amount) AS amount FROM bank_orders AS o
+                    SELECT o.buyer, coalesce(-l.delta, o.received_amount) AS amount, coalesce(l.currency, 'vnd') AS currency
+                    FROM bank_orders AS o
                     LEFT JOIN wallet_ledger AS l ON l.kind='purchase' AND l.reference=o.code WHERE o.code=?
                 """, (job["code"],)).fetchone()
                 if paid and paid["amount"]:
@@ -726,14 +894,15 @@ class BankOrders:
                     state = "refunded"
             changed = self.db.execute("""
                 UPDATE bank_orders SET state=?, delivery=?, provider_code=?, checked_after=?,
-                    attempts=CASE WHEN ?='paid' THEN attempts-1 ELSE attempts END
+                    attempts=CASE WHEN ?='paid' THEN attempts-1 ELSE attempts END,
+                    delivered_at=CASE WHEN ?='fulfilled' THEN ? ELSE delivered_at END
                 WHERE code=? AND state=? AND attempts=?
             """, (state, result.content, result.provider_code, int(time()) + result.delay,
-                  state, job["code"], current, job["attempts"])).rowcount
+                  state, state, int(time()), job["code"], current, job["attempts"])).rowcount
             if changed and refund:
                 self.db.execute("""
-                    INSERT INTO wallet_ledger(buyer,kind,reference,delta,created) VALUES (?,'refund',?,?,?)
-                """, (refund["buyer"],job["code"],refund["amount"],int(time())))
+                    INSERT INTO wallet_ledger(buyer,kind,reference,delta,created,currency) VALUES (?,'refund',?,?,?,?)
+                """, (refund["buyer"],job["code"],refund["amount"],int(time()),refund["currency"]))
 
     def deliver_stock(self, job):
         """Hand the shop's own accounts to an order in 'sending'; False when too few are left."""
@@ -746,9 +915,9 @@ class BankOrders:
             if len(items) < job["quantity"]:
                 return False
             changed = self.db.execute("""
-                UPDATE bank_orders SET state='fulfilled', delivery=?, checked_after=0
+                UPDATE bank_orders SET state='fulfilled', delivery=?, checked_after=0, delivered_at=?
                 WHERE code=? AND state='sending' AND attempts=?
-            """, ("\n".join(item["content"] for item in items), job["code"], job["attempts"])).rowcount
+            """, ("\n".join(item["content"] for item in items), int(time()), job["code"], job["attempts"])).rowcount
             if changed:
                 # The inventory counts an account as sold once an order row holds it.
                 self.db.executemany("""
@@ -759,9 +928,9 @@ class BankOrders:
 
     def topup_notice(self):
         return self.db.execute("""
-            SELECT * FROM wallet_topups WHERE state IN ('credited','review') AND notified=0 AND checked_after<=?
+            SELECT * FROM wallet_topups WHERE state IN ('credited','review') AND notified=0 AND checked_after<=? AND currency=?
             ORDER BY created LIMIT 1
-        """, (int(time()),)).fetchone()
+        """, (int(time()), self.currency)).fetchone()
 
     def topup_notified(self, code, sent):
         with self.db:
@@ -771,8 +940,8 @@ class BankOrders:
     def notice(self):
         return self.db.execute("""
             SELECT * FROM bank_orders WHERE state IN ('fulfilled','review','refunded') AND notified=0 AND checked_after<=?
-            ORDER BY created LIMIT 1
-        """, (int(time()),)).fetchone()
+            AND currency=? ORDER BY created LIMIT 1
+        """, (int(time()), self.currency)).fetchone()
 
     def notified(self, code, sent):
         with self.db:
@@ -810,10 +979,13 @@ def transfer_for(sepay, order):
     )) if candidates else None
 
 
-def qr_details(account, bank, prefix, order=None):
+QR_TEMPLATES = {"compact": "Khung VietQR kèm logo ngân hàng", "qr_only": "Chỉ mã QR"}
+
+
+def qr_details(account, bank, prefix, order=None, template="compact"):
     code = order["code"] if order else "KIEMTRA"
     content = " ".join(filter(None, (prefix, code)))
-    params = {"acc": account, "bank": bank, "des": content, "template": "compact"}
+    params = {"acc": account, "bank": bank, "des": content, "template": template if template in QR_TEMPLATES else "compact"}
     if order:
         params["amount"] = order["amount"]
     return "https://vietqr.app/img?" + urlencode(params), content

@@ -14,8 +14,11 @@ from app.services.supplier import NoRedirect
 
 
 USDT_UNIT = 1_000_000
-BINANCE_CHANNELS = {"binance_pay": "Binance Pay", "binance_bep20": "USDT (BEP20)"}
+BINANCE_CHANNELS = {"binance_pay": "Binance Pay", "binance_bep20": "USDT (BEP20)", "binance_trc20": "USDT (TRC20)"}
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
+TRON_ADDRESS = re.compile(r"T[1-9A-HJ-NP-Za-km-z]{33}")
+# Each on-chain channel: Binance's network name and its deposit address pattern. TRON addresses are case-sensitive.
+NETWORKS = {"binance_bep20": ("BSC", ADDRESS), "binance_trc20": ("TRX", TRON_ADDRESS)}
 PAY_ID = re.compile(r"[0-9]{4,32}")
 HISTORY_SECONDS = 3 * 86400
 
@@ -47,8 +50,9 @@ class BinanceTopups:
     pay_id: str
     bep20: bool
     rate: int
+    trc20: bool = False
     _history: dict = field(default_factory=dict, init=False, repr=False)
-    _bep20_destination: tuple = field(default=(0, None), init=False, repr=False)
+    _destinations: dict = field(default_factory=dict, init=False, repr=False)
     _verified_pay_id: str = field(default="", init=False, repr=False)
 
     @classmethod
@@ -57,10 +61,11 @@ class BinanceTopups:
         pay_id = values.get("BINANCE_PAY_ID", "").strip()
         return cls(values.get("BINANCE_API_KEY", "").strip(), values.get("BINANCE_API_SECRET", "").strip(),
                    pay_id if PAY_ID.fullmatch(pay_id) else "", values.get("BINANCE_BEP20_ENABLED", "0") == "1",
-                   int(rate) if re.fullmatch(r"[1-9][0-9]{0,8}", rate) else 0)
+                   int(rate) if re.fullmatch(r"[1-9][0-9]{0,8}", rate) else 0, values.get("BINANCE_TRC20_ENABLED", "0") == "1")
 
     def ready(self, channel):
-        method = channel == "binance_pay" or channel == "binance_bep20" and self.bep20
+        method = (channel == "binance_pay" or channel == "binance_bep20" and self.bep20
+                  or channel == "binance_trc20" and self.trc20)
         return bool(self.can_read and self.rate and method)
 
     @property
@@ -95,26 +100,27 @@ class BinanceTopups:
                 self._verified_pay_id = uid
             return self._verified_pay_id, 0
         now = monotonic()
-        valid_until, destination = self._bep20_destination
+        name, pattern = NETWORKS[channel]
+        valid_until, destination = self._destinations.get(channel, (0, None))
         if now < valid_until:
             if destination is None:
-                raise BinanceError("Địa chỉ nạp BEP20 chưa sẵn sàng.")
+                raise BinanceError(f"Địa chỉ nạp {BINANCE_CHANNELS[channel]} chưa sẵn sàng.")
             return destination
-        self._bep20_destination = (now + 30, None)
+        self._destinations[channel] = (now + 30, None)
         assets = self.get("/sapi/v1/capital/config/getall")
         coin = next((asset for asset in assets if isinstance(asset, dict) and asset.get("coin") == "USDT"), None) if isinstance(assets, list) else None
         networks = coin.get("networkList") if coin else None
-        network = next((entry for entry in networks if isinstance(entry, dict) and entry.get("network") == "BSC"), None) if isinstance(networks, list) else None
+        network = next((entry for entry in networks if isinstance(entry, dict) and entry.get("network") == name), None) if isinstance(networks, list) else None
         if not network or network.get("depositEnable") is not True or network.get("resetAddressStatus") is True:
-            raise BinanceError("Binance chưa nhận USDT trên BNB Smart Chain.")
+            raise BinanceError(f"Binance chưa nhận {BINANCE_CHANNELS[channel]}.")
         minimum = usdt_units(network.get("depositDust"))
-        address = self.get("/sapi/v1/capital/deposit/address", coin="USDT", network="BSC")
+        address = self.get("/sapi/v1/capital/deposit/address", coin="USDT", network=name)
         if (minimum is None or not isinstance(address, dict) or address.get("coin") != "USDT" or address.get("tag")
-                or not isinstance(address.get("address"), str) or not ADDRESS.fullmatch(address["address"])):
-            raise BinanceError("Không xác minh được địa chỉ nạp USDT (BEP20).")
+                or not isinstance(address.get("address"), str) or not pattern.fullmatch(address["address"])):
+            raise BinanceError(f"Không xác minh được địa chỉ nạp {BINANCE_CHANNELS[channel]}.")
         self.history(channel)
-        destination = (address["address"].lower(), minimum)
-        self._bep20_destination = (now + 60, destination)
+        destination = (address["address"].lower() if channel == "binance_bep20" else address["address"], minimum)
+        self._destinations[channel] = (now + 60, destination)
         return destination
 
     def history(self, channel):
@@ -143,9 +149,13 @@ def binance_transfer_for(binance, topup):
         transactions = binance.history(channel)
     except BinanceError:
         return None
-    matches = {}
+    # A reference the buyer gave names their payment, so a sum short of the quote's odd digits still counts.
+    given = (dict(topup).get("reference") or "").lower().removeprefix("0x")
+    least = topup["crypto_units"] // (USDT_UNIT // 100) * (USDT_UNIT // 100)
+    matches, named = {}, None
     for tx in transactions:
-        if not isinstance(tx, dict) or usdt_units(tx.get("amount")) != topup["crypto_units"]:
+        units = usdt_units(tx.get("amount")) if isinstance(tx, dict) else None
+        if units is None:
             continue
         if channel == "binance_pay":
             receiver = tx.get("receiverInfo")
@@ -155,19 +165,29 @@ def binance_transfer_for(binance, topup):
             reference, stamp = tx.get("transactionId"), tx.get("transactionTime")
             if not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", reference):
                 continue
+            ids = {reference.lower(), str(tx.get("orderId") or "").lower()}
         else:
-            if (tx.get("coin") != "USDT" or tx.get("network") != "BSC" or tx.get("status") != 1
+            address = str(tx.get("address", ""))
+            if (tx.get("coin") != "USDT" or tx.get("network") != NETWORKS[channel][0] or tx.get("status") != 1
                     or tx.get("transferType") != 0 or tx.get("travelRuleStatus", 0) != 0
-                    or str(tx.get("address", "")).lower() != topup["receiver"]):
+                    or (address.lower() if channel == "binance_bep20" else address) != topup["receiver"]):
                 continue
             reference, stamp = tx.get("txId"), tx.get("insertTime")
             if not isinstance(reference, str) or not re.fullmatch(r"(?:0x)?[0-9a-fA-F]{64}", reference):
                 continue
             reference = reference.lower().removeprefix("0x")
+            ids = {reference}
+        claimed = bool(given) and given in ids
+        if units != topup["crypto_units"] and not (claimed and units >= least):
+            continue
         if type(stamp) is not int or not topup["created"] * 1000 <= stamp <= int(time() * 1000):
             continue
         key = f"{channel}:{reference}"
-        matches[key] = (key, topup["crypto_units"], stamp // 1000)
+        matches[key] = (key, units, stamp // 1000)
+        if claimed:
+            named = matches[key]
+    if named:
+        return named
     if len(matches) == 1:
         return next(iter(matches.values()))
     return None

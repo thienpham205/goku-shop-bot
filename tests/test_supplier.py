@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from app.bot.handlers import (
-    CATALOG_BUTTON_LIMIT, CATALOG_MARKUP_BUDGET, CatalogSync, ShopBot, TelegramError, catalog_row_size,
+    CATALOG_BUTTON_LIMIT, CATALOG_PAGE, CatalogSync, ShopBot,
 )
 from app.bot.navigation import BRANDS, product_brand
 from app.config import Settings
@@ -219,8 +219,6 @@ class CatalogTests(TestCase):
                 self.assertIn("Số lượng mỗi đơn: 1", card["text"])
                 self.assertIn("Kỳ hạn: 1, 3 tháng", card["text"])
                 self.assertNotIn("buy:", str(card["reply_markup"]))
-                bot.admin(101, "/sync", "")
-                executor.submit.assert_not_called()
             finally:
                 store.close()
 
@@ -254,7 +252,7 @@ class CatalogTests(TestCase):
                 bot.callback({"id": "shop", "from": {"id": 101}, "message": {"chat": {"id": 101}, "message_id": 9},
                               "data": purchase["callback_data"]})
                 opened = api.sent("editMessageText")[-1]
-                self.assertTrue(opened["text"].startswith("1 sản phẩm"))
+                self.assertTrue(opened["text"].startswith("🛍"))
                 self.assertIn("b:canva", str(opened["reply_markup"]))
                 self.assertIn("sourcetypes", str(opened["reply_markup"]))
                 canva = opened["reply_markup"]["inline_keyboard"][0][0]
@@ -306,8 +304,15 @@ class CatalogTests(TestCase):
         message, = api.sent("sendMessage")
         rows = message["reply_markup"]["inline_keyboard"]
         self.assertEqual(sum(button["callback_data"].startswith("b:") for row in rows for button in row), 78)
-        self.assertGreater(sum(map(catalog_row_size, rows)), CATALOG_MARKUP_BUDGET)
-        self.assertFalse(bot.catalog_deliveries)
+        self.assertNotIn("Trang", str(rows))
+
+        with patch("app.bot.handlers.CATALOG_BUTTON_LIMIT", 60):  # more folders than one message can hold
+            bot.source_catalog(101)
+        first = api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        turn = next(row for row in first if "Trang 1/2" in str(row))
+        bot.callback({"id": "turn", "from": {"id": 101}, "message": {"chat": {"id": 101}, "message_id": 9},
+                      "data": turn[-1]["callback_data"]})
+        self.assertEqual(turn[-1]["callback_data"], "source:1")
 
     def test_refresh_product_list_shares_sync_and_edits_each_requested_message(self):
         with patch("app.services.supplier.time", return_value=10):
@@ -345,56 +350,50 @@ class CatalogTests(TestCase):
         self.assertFalse(bot.catalog_refreshes)
         self.assertEqual(len(api.sent("sendMessage")), 1)
 
-    def test_opening_shop_shows_groups_then_reveals_selected_products_without_page_buttons(self):
+    def test_a_long_product_list_turns_pages_inside_one_message(self):
         payload = response()
         payload["products"] = [response(f"item-{index}")["products"][0] for index in range(210)]
         other = response("gemini")["products"][0]
         other["name"] = "Gemini Pro"
         payload["products"].append(other)
         self.catalog.save(parse_products(payload))
-        with TemporaryDirectory() as directory:
-            store = ShopStore(Path(directory) / "shop.sqlite3")
-            try:
-                api = FakeTelegram()
-                sync = CatalogSync(self.catalog, Mock(), "mock", 0)
-                bot = ShopBot(api, store, Settings("", frozenset({100}), "Tiệm", None, "", True), "ExampleBot", sync)
-                bot.catalog_groups(101)
-                self.assertEqual(len(api.sent("sendMessage")), 1)
-                self.assertFalse(bot.catalog_deliveries)
-                rows = api.sent("sendMessage")[0]["reply_markup"]["inline_keyboard"]
-                group = next(button for row in rows for button in row if button["callback_data"] == "b:canva")
-                self.assertEqual(group["text"], "🎨 Canva")
-                self.assertFalse(any(button["callback_data"].startswith("si:") for row in rows for button in row))
-                bot.callback({"id": "open-canva", "from": {"id": 101}, "message": {"chat": {"id": 101}},
-                              "data": group["callback_data"]})
-                self.assertIn("210 sản phẩm", api.sent("sendMessage")[1]["text"])
-                scheduled = bot.catalog_deliveries[101].next_at
-                with patch("app.bot.handlers.monotonic", return_value=scheduled), patch.object(
-                    api, "call", side_effect=TelegramError(429, "rate limited", retry_after=4)
-                ):
-                    self.assertTrue(bot.process_catalog_work())
-                self.assertEqual(bot.catalog_deliveries[101].next_at, scheduled + 4)
-                pending = len(bot.catalog_deliveries[101].messages)
-                with patch("app.bot.handlers.monotonic", return_value=scheduled + 4), patch.object(
-                    api, "call", side_effect=TelegramError(400, "Bad Request: reply markup is too long")
-                ):
-                    self.assertTrue(bot.process_catalog_work())
-                self.assertEqual(len(bot.catalog_deliveries[101].messages), pending + 1)
-                while bot.catalog_deliveries:
-                    with patch("app.bot.handlers.monotonic", return_value=bot.catalog_deliveries[101].next_at):
-                        bot.process_catalog_work()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = ShopStore(Path(directory.name) / "shop.sqlite3")
+        self.addCleanup(store.close)
+        api = FakeTelegram()
+        bot = ShopBot(api, store, Settings("", frozenset({100}), "Tiệm", None, "", True), "ExampleBot",
+                      CatalogSync(self.catalog, Mock(), "mock", 0))
 
-                seen = set()
-                for call in api.sent("sendMessage"):
-                    rows = call["reply_markup"]["inline_keyboard"]
-                    buttons = [button for row in rows for button in row]
-                    self.assertLessEqual(len(buttons), CATALOG_BUTTON_LIMIT)
-                    self.assertLessEqual(sum(map(catalog_row_size, rows)), CATALOG_MARKUP_BUDGET)
-                    self.assertFalse(any("Trang" in button["text"] for button in buttons))
-                    seen.update(button["callback_data"] for button in buttons if button["callback_data"].startswith("si:"))
-                self.assertEqual(len(seen), 210)
-            finally:
-                store.close()
+        def click(action):
+            bot.callback({"id": "tap", "from": {"id": 101}, "message": {"chat": {"id": 101}, "message_id": 9}, "data": action})
+            return api.sent("editMessageText")[-1]
+
+        bot.catalog_groups(101)
+        rows = api.sent("sendMessage")[0]["reply_markup"]["inline_keyboard"]
+        group = next(button for row in rows for button in row if button["callback_data"] == "b:canva")
+        self.assertEqual(group["text"], "🎨 Canva")
+        self.assertFalse(any(button["callback_data"].startswith("si:") for row in rows for button in row))
+        page, seen = click(group["callback_data"]), []
+        for number in range(1, 12):
+            self.assertIn("210 sản phẩm", page["text"])
+            rows = page["reply_markup"]["inline_keyboard"]
+            items = [row[0]["callback_data"] for row in rows if row[0]["callback_data"].startswith("si:")]
+            self.assertLessEqual(len(items), CATALOG_PAGE)
+            self.assertLessEqual(sum(map(len, rows)), CATALOG_BUTTON_LIMIT)
+            seen += items
+            turn = {button["text"]: button["callback_data"] for button in next(row for row in rows if "Trang" in str(row))}
+            self.assertIn(f"Trang {number}/11", turn)
+            self.assertEqual(("‹ Trước" in turn, "Sau ›" in turn), (number > 1, number < 11))
+            if number < 11:
+                page = click(turn["Sau ›"])
+        self.assertEqual(len(set(seen)), 210)
+        self.assertEqual(len(api.sent("sendMessage")), 1)  # every page edited the same message
+
+        detail = click(seen[25])["reply_markup"]["inline_keyboard"][-1][0]  # a product of page 2 goes back to page 2
+        self.assertEqual(detail["callback_data"], "sl:b:1:0:canva")
+        self.assertIn("Trang 2/11", str(click(detail["callback_data"])["reply_markup"]))
+        self.assertIn("Trang 11/11", str(click("sl:b:500:0:canva")["reply_markup"]))  # that page is gone: the last one
 
     def test_accented_search_stock_filter_and_detail_back_button(self):
         payload = response()
@@ -426,10 +425,8 @@ class CatalogTests(TestCase):
                 product = click(details)
                 self.assertIn("Tồn kho nguồn: 3", product["text"])
                 self.assertIn("&lt;Nội dung&gt;", product["text"])
-                self.assertNotIn("Hết mô tả.", product["text"])
+                self.assertIn("Hết mô tả.</blockquote>", product["text"])
                 rows = product["reply_markup"]["inline_keyboard"]
                 self.assertEqual(rows[-1][0]["callback_data"], "sl:q:0:0:tai khoan canva")
-                expanded = click(rows[0][0]["callback_data"])
-                self.assertIn("Hết mô tả.", expanded["text"])
             finally:
                 store.close()

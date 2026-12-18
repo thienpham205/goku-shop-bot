@@ -1,3 +1,4 @@
+import json
 import re
 from unicodedata import combining, normalize
 
@@ -164,6 +165,32 @@ def listing_brands(name):
 def listing_label(name, *, gemini=False):
     short = gemini_button(name)[1] if gemini else None
     return short or (name if len(name) <= 31 else name[:30].rstrip() + "…")
+
+
+# A folder the shop made in the web admin; brand folders use their brand key.
+CUSTOM_FOLDER = re.compile(r"f[1-9][0-9]{0,3}")
+MAX_FOLDER_ROW = 4
+
+
+def folder_design(settings):
+    """The catalog menu the shop designed in the web admin, from its settings.
+
+    Returns (rows, names, assign): rows of folder keys as the menu shows them (empty when not designed), the shop's
+    folder names (a custom folder exists only while it has one) and product id -> the folder it was moved to.
+    """
+    def load(key, kind):
+        try:
+            value = json.loads(settings.get(key) or "null")
+        except ValueError:
+            value = None
+        return value if isinstance(value, kind) else kind()
+
+    names = {key: name.strip()[:40] for key, name in load("folder_names", dict).items()
+             if (key in BRANDS or CUSTOM_FOLDER.fullmatch(key)) and isinstance(name, str) and name.strip()}
+    known = lambda key: isinstance(key, str) and (key in BRANDS or key in names)
+    rows = [[key for key in row if known(key)][:MAX_FOLDER_ROW] for row in load("folder_rows", list) if isinstance(row, list)]
+    assign = {product: key for product, key in load("folder_assign", dict).items() if isinstance(product, str) and known(key)}
+    return [row for row in rows if row], names, assign
 
 
 def brand_sort_key(brand):

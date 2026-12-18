@@ -10,22 +10,34 @@ tối thiểu bằng giá nguồn. Bot mua ở nguồn bằng khóa của quản
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from decimal import Decimal
+import json
+from math import inf
 from pathlib import Path
+import re
 from secrets import token_hex
 import sqlite3
 from time import time
 
 from app.services.payments.binance import USDT_UNIT, usdt_label
 from app.services.payments.sepay_orders import BankOrders
-from app.services.shop import ShopStore
-from app.services.supplier import MARKET_PREFIX, OWN_PREFIX, SupplierCatalog, SupplierProduct, fetch_products
+from app.services.shop import HANDMADE, ShopStore
+from app.services.providers import PROVIDERS, fetch as fetch_provider, fetch_balance as fetch_provider_balance, vnd_price
+from app.services.supplier import MARKET_PREFIX, OWN_PREFIX, CatalogError, SupplierCatalog, SupplierProduct, fetch_products
 
 LEDGER_KINDS = {"deposit": "Nạp ví chợ", "withdrawal": "Rút ví chợ", "purchase": "Nhập hàng chợ",
                 "sale": "Bán qua chợ", "refund": "Hoàn tiền nhập hàng"}
 DEPOSIT_METHODS = {"bep20": "USDT (BEP20)", "binance_pay": "Binance ID"}
-DEPOSIT_STATES = {"pending": "Chờ duyệt", "approved": "Đã cộng ví", "rejected": "Từ chối"}
+DEPOSIT_STATES = {"pending": "Đang đối chiếu", "approved": "Đã cộng ví", "rejected": "Từ chối"}
 WITHDRAWAL_STATES = {"pending": "Chờ chuyển", "paid": "Đã chuyển", "rejected": "Từ chối · đã hoàn ví"}
 SOURCE = "source"  # listings.database of the admin's source products: the goods come from the source API
+
+
+def provider_kind(sku):
+    """Which other source a SOURCE listing comes from ("<kind>:<id>"), or None for the main source."""
+    kind = sku.partition(":")[0]
+    return kind if ":" in sku and kind in PROVIDERS else None
+WAITING = object()  # deliver(): the seller hands a "manual" product over by hand, the order waits for it
+MONTH = 30 * 86400  # one share of a hold over several months
 
 
 def unit_price(product):
@@ -36,11 +48,17 @@ def unit_price(product):
     return int(amount) if 0 < amount <= 2**62 and amount == amount.to_integral_value() else None
 
 
+def market_price(listing, source_price):
+    """What a source product costs on the market: the admin's price, but never under the source price."""
+    return max(listing["own_price"] or 0, source_price)
+
+
 class Market:
     def __init__(self, path):
         # The admin's source catalog sits beside the market; bots refresh it at checkout with the admin's key.
         self.source = SupplierCatalog(Path(path).with_name("source.sqlite3"))
         self.source_cache = (None, {})
+        self.provider_cache = (None, {})
         self.db = sqlite3.connect(path, timeout=5)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -108,6 +126,14 @@ class Market:
             -- a TxID pays for one deposit; rejecting a request frees it for a corrected one
             CREATE UNIQUE INDEX IF NOT EXISTS deposits_txid ON deposits (method, txid) WHERE state <> 'rejected';
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            -- the last read of each other source: balance in its own money, products as JSON, why the last read failed
+            CREATE TABLE IF NOT EXISTS provider_catalog (
+                kind TEXT PRIMARY KEY,
+                synced INTEGER NOT NULL DEFAULT 0,
+                balance TEXT,
+                error TEXT NOT NULL DEFAULT '',
+                products TEXT NOT NULL DEFAULT '[]'
+            );
             -- part of a sale kept back for the warranty period, paid to the seller when it ends
             CREATE TABLE IF NOT EXISTS holds (
                 reference TEXT PRIMARY KEY,
@@ -138,6 +164,56 @@ class Market:
                 settled INTEGER
             );
         """)
+        # A reseller's own name, brand, description and usage guide for a listing (NULL shows the seller's),
+        # and whether it pays the seller in full at once, waiving the warranty hold for its own orders.
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(resales)")}
+        for column, kind in (("name", "TEXT"), ("category", "TEXT"), ("description", "TEXT"), ("guide", "TEXT"),
+                             ("trust", "INTEGER NOT NULL DEFAULT 0")):
+            if column not in columns:
+                try:
+                    self.db.execute(f"ALTER TABLE resales ADD COLUMN {column} {kind}")
+                except sqlite3.OperationalError as error:
+                    if "duplicate column" not in str(error):  # another bot added it first
+                        raise
+        # A change note may name one reseller and keep the listing's name and seller's bot, so a removal still reaches
+        # the shops that resold the listing once the listing and its resales are gone.
+        change_columns = {row[1] for row in self.db.execute("PRAGMA table_info(changes)")}
+        for column, kind in (("kind", "TEXT NOT NULL DEFAULT 'changed'"), ("reseller", "TEXT"), ("name", "TEXT"), ("bot", "TEXT")):
+            if column not in change_columns:
+                try:
+                    self.db.execute(f"ALTER TABLE changes ADD COLUMN {column} {kind}")
+                except sqlite3.OperationalError as error:
+                    if "duplicate column" not in str(error):
+                        raise
+        # The admin's own market price for a source product (NULL sells it at the source price), and whether the admin
+        # took it out of sight: off the market and out of every reseller's bot, which keep their settings for it.
+        listing_columns = {row[1] for row in self.db.execute("PRAGMA table_info(listings)")}
+        for column in ("own_price INTEGER", "hidden INTEGER NOT NULL DEFAULT 0"):
+            if column.split()[0] not in listing_columns:
+                try:
+                    self.db.execute(f"ALTER TABLE listings ADD COLUMN {column}")
+                except sqlite3.OperationalError as error:
+                    if "duplicate column" not in str(error):
+                        raise
+        # A trade of a product handed over by hand waits in 'taking' until its seller does that; email: whom a slot is
+        # for; told: the seller's bot has announced it.
+        trade_columns = {row[1] for row in self.db.execute("PRAGMA table_info(trades)")}
+        for column in ("manual INTEGER NOT NULL DEFAULT 0", "email TEXT NOT NULL DEFAULT ''", "told INTEGER NOT NULL DEFAULT 0"):
+            if column.split()[0] not in trade_columns:
+                try:
+                    self.db.execute(f"ALTER TABLE trades ADD COLUMN {column}")
+                except sqlite3.OperationalError as error:
+                    if "duplicate column" not in str(error):
+                        raise
+        # A hold on a product that lasts several months is paid out a share each month (done of months, paid so far).
+        hold_columns = {row[1] for row in self.db.execute("PRAGMA table_info(holds)")}
+        for column in ("months INTEGER NOT NULL DEFAULT 1", "done INTEGER NOT NULL DEFAULT 0", "paid INTEGER NOT NULL DEFAULT 0"):
+            if column.split()[0] not in hold_columns:
+                try:
+                    self.db.execute(f"ALTER TABLE holds ADD COLUMN {column}")
+                except sqlite3.OperationalError as error:
+                    if "duplicate column" not in str(error):
+                        raise
 
     @contextmanager
     def transaction(self):
@@ -160,12 +236,86 @@ class Market:
             self.db.executemany("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
                                 (("source_key", key), ("source_seller", seller)))
 
+    def provider_key(self, kind):
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", ("provider_key:" + kind,)).fetchone()
+        return row[0] if row else ""
+
+    def configure_provider(self, kind, key, seller):
+        """Save the admin's API key for another source; an empty key forgets the key and what was read with it.
+        The admin's account (seller) sells its goods, like the main source's."""
+        with self.transaction():
+            self.db.execute("INSERT INTO settings (key, value) VALUES ('source_seller', ?) ON CONFLICT (key) DO UPDATE "
+                            "SET value=excluded.value WHERE value=''", (seller,))
+            if key:
+                self.db.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                                ("provider_key:" + kind, key))
+            else:
+                self.db.execute("DELETE FROM settings WHERE key=?", ("provider_key:" + kind,))
+                self.db.execute("DELETE FROM provider_catalog WHERE kind=?", (kind,))
+
+    def provider_state(self, kind):
+        """What the last read of a source found; never its key."""
+        row = self.db.execute("SELECT * FROM provider_catalog WHERE kind=?", (kind,)).fetchone()
+        return {"key": bool(self.provider_key(kind)), "synced": row["synced"] if row else 0,
+                "balance": row["balance"] if row else None, "error": row["error"] if row else "",
+                "products": json.loads(row["products"]) if row else []}
+
+    def provider_balance(self, kind):
+        """The balance at a source now, in VND."""
+        balance = fetch_provider_balance(kind, self.provider_key(kind))
+        if balance is None:
+            raise CatalogError(f"Không đọc được số dư {PROVIDERS[kind].name}.")
+        return int(balance if PROVIDERS[kind].currency == "VND" else balance * self.deposit_settings()["rate"])
+
+    def provider_products(self):
+        """Every other source's products by "<kind>:<id>", priced in VND; none from a source whose money has no rate."""
+        rate = self.deposit_settings()["rate"]
+        synced = [tuple(row) for row in self.db.execute("SELECT kind, synced FROM provider_catalog ORDER BY kind")]
+        if self.provider_cache[0] != (rate, synced):
+            found = {}
+            for row in self.db.execute("SELECT kind, products FROM provider_catalog").fetchall():
+                for item in json.loads(row["products"]) if row["kind"] in PROVIDERS else ():
+                    if price := vnd_price(item["price"], PROVIDERS[row["kind"]].currency, rate):
+                        sku = f"{row['kind']}:{item['sku']}"
+                        found[sku] = SupplierProduct(sku, item["name"], "account", str(price), "VND", item["stock"], "")
+            self.provider_cache = ((rate, synced), found)
+        return self.provider_cache[1]
+
+    def sync_provider(self, kind):
+        """Read a source's balance and catalog now and list it on the market. Keeps the last catalog and records why when the read fails
+        (raises CatalogError); returns the product count."""
+        try:
+            balance, products = fetch_provider(kind, self.provider_key(kind))
+        except CatalogError as error:
+            with self.transaction():
+                self.db.execute("INSERT INTO provider_catalog (kind, error) VALUES (?, ?) ON CONFLICT (kind) DO UPDATE SET error=excluded.error",
+                                (kind, str(error)))
+            raise
+        rows = [{**product, "price": None if product["price"] is None else str(product["price"])} for product in products]
+        with self.transaction():
+            self.db.execute("""
+                INSERT INTO provider_catalog (kind, synced, balance, error, products) VALUES (?, ?, ?, '', ?)
+                ON CONFLICT (kind) DO UPDATE SET synced=excluded.synced, balance=excluded.balance, error='', products=excluded.products
+            """, (kind, int(time()), None if balance is None else str(balance), json.dumps(rows, ensure_ascii=False)))
+        self.provider_cache = (None, {})  # two reads can land in the same second
+        self.list_source([product for sku, product in self.provider_products().items() if provider_kind(sku) == kind])
+        return len(rows)
+
+    def sync_providers(self):
+        """Read every source the admin saved a key for; one that fails keeps its error and does not stop the rest."""
+        for kind in PROVIDERS:
+            if self.provider_key(kind):
+                try:
+                    self.sync_provider(kind)
+                except CatalogError:
+                    pass
+
     def source_products(self):
-        """The source catalog by product id, read again only after a sync saved a new one."""
+        """Every source's products by product id, read again only after a sync saved a new catalog."""
         fetched = self.source.db.execute("SELECT fetched_at FROM supplier_catalog").fetchone()
         if fetched != self.source_cache[0]:
             self.source_cache = (fetched, {product.product_id: product for product in self.source.load()[1]})
-        return self.source_cache[1]
+        return self.source_cache[1] | self.provider_products()
 
     def sync_source(self):
         """Fetch the source catalog with the admin's key and list every product as the admin's. Returns the count.
@@ -178,18 +328,51 @@ class Market:
             return None
         products = fetch_products(settings["key"])
         self.source.save(products)
+        self.list_source(products)
+        with self.db:
+            self.db.execute("INSERT INTO settings (key, value) VALUES ('source_synced', ?) ON CONFLICT (key) DO UPDATE "
+                            "SET value=excluded.value", (str(int(time())),))
+        return len(products)
+
+    def list_source(self, products):
+        """Put source products on the market as the admin's, writing only what changed."""
+        settings = self.source_settings()
         listed = {row["sku"]: row for row in self.db.execute("SELECT * FROM listings WHERE database=?", (SOURCE,))}
         for product in products:
             price, old = unit_price(product), listed.get(product.product_id)
+            if price is not None and old:
+                price = market_price(old, price)
             if price is None or (old and (old["seller"], old["name"], old["description"], old["price"])
                                  == (settings["seller"], product.name, product.description, price)):
                 continue
             self.put(settings["seller"], "", SOURCE, {"sku": product.product_id, "name": product.name,
                                                       "description": product.description, "category": None}, price, price)
+
+    def set_source_price(self, listing_id, price):
+        """The admin's market price for a source product (None: the source price). Resellers pay it, the admin keeps
+        what it adds over the source price; it never sells under the source price. Returns the market price."""
+        listing = self.listing(listing_id)
+        if listing is None or listing["database"] != SOURCE:
+            return None
         with self.db:
-            self.db.execute("INSERT INTO settings (key, value) VALUES ('source_synced', ?) ON CONFLICT (key) DO UPDATE "
-                            "SET value=excluded.value", (str(int(time())),))
-        return len(products)
+            self.db.execute("UPDATE listings SET own_price=? WHERE id=?", (price, listing_id))
+        item = self.source_products().get(listing["sku"])
+        unit = unit_price(item) if item else None
+        if unit is None:
+            return price or listing["price"]
+        listing = self.listing(listing_id)
+        sold = market_price(listing, unit)
+        self.put(listing["seller"], listing["bot"], SOURCE, {"sku": listing["sku"], "name": listing["name"],
+                                                            "description": listing["description"], "category": listing["category"]},
+                 sold, sold)
+        return sold
+
+    def hide_source(self, listing_id, hidden):
+        """Take a source product off the market and out of every reseller's bot, or bring it back. Paid orders still go
+        through."""
+        with self.db:
+            return self.db.execute("UPDATE listings SET hidden=? WHERE id=? AND database=?",
+                                   (int(hidden), listing_id, SOURCE)).rowcount == 1
 
     def source_listing(self, product_id):
         """The listing behind a market product id when it is one of the admin's source products."""
@@ -211,10 +394,11 @@ class Market:
             trade = self.db.execute("SELECT state FROM trades WHERE reseller=? AND code=?", (reseller, job["code"])).fetchone()
             if charged and trade is None:
                 self.db.execute("""
-                    INSERT INTO trades (reseller, code, listing_id, seller, database, sku, name, quantity, cost, state, delivery, created)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'done', ?, ?)
+                    INSERT INTO trades (reseller, code, listing_id, seller, database, sku, name, quantity, cost, state, delivery, created,
+                        email)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'done', ?, ?, ?)
                 """, (reseller, job["code"], listing["id"], listing["seller"], SOURCE, listing["sku"], listing["name"],
-                      job["quantity"], cost, result.content, now))
+                      job["quantity"], cost, result.content, now, slot_email(job)))
                 self.db.executemany("INSERT INTO ledger (account, kind, reference, delta, created) VALUES (?, ?, ?, ?, ?)",
                                     ((reseller, "purchase", reference, -cost, now), (listing["seller"], "sale", reference, cost, now)))
             elif result.state == "rejected" and trade and trade["state"] == "done":
@@ -239,7 +423,8 @@ class Market:
             if old:
                 notes = [f"Tên: {old['name']} → {product['name']}" if old["name"] != product["name"] else "",
                          f"Giá chợ: {old['price']:,} → {price:,}" if old["price"] != price else "",
-                         f"Giá tối thiểu treo: {old['min_price']:,} → {min_price:,}" if old["min_price"] != min_price else ""]
+                         f"Giá tối thiểu treo: {old['min_price']:,} → {min_price:,}" if old["min_price"] != min_price else "",
+                         "Đổi mô tả" if old["description"] != product["description"] else ""]
                 if any(notes):
                     self.db.execute("INSERT INTO changes (listing_id, note, created) VALUES (?, ?, ?)",
                                     (old["id"], " · ".join(filter(None, notes)).replace(",", "."), int(time())))
@@ -254,6 +439,12 @@ class Market:
 
     def remove(self, seller, listing_id):
         with self.db:
+            # every shop that resold it is told, by name: the listing and its resales go with the delete
+            self.db.execute("""
+                INSERT INTO changes (listing_id, note, created, kind, reseller, name, bot)
+                SELECT l.id, '', ?, 'removed', r.reseller, l.name, l.bot FROM listings AS l JOIN resales AS r ON r.listing_id=l.id
+                WHERE l.id=? AND l.seller=?
+            """, (int(time()), listing_id, seller))
             return self.db.execute("DELETE FROM listings WHERE id=? AND seller=?", (listing_id, seller)).rowcount == 1
 
     def resellers(self):
@@ -264,15 +455,44 @@ class Market:
         return result
 
     def resold(self, reseller):
+        """What this account resells, without what the admin hid."""
         return self.db.execute("""
-            SELECT l.* FROM resales AS r JOIN listings AS l ON l.id=r.listing_id WHERE r.reseller=?
+            SELECT l.*, r.name AS own_name, r.category AS own_category, r.description AS own_description, r.guide AS guide,
+                r.trust
+            FROM resales AS r JOIN listings AS l ON l.id=r.listing_id WHERE r.reseller=? AND NOT l.hidden
             ORDER BY l.name COLLATE NOCASE, l.id
         """, (reseller,)).fetchall()
 
     def resell(self, listing_id, reseller, bot):
         with self.db:
-            self.db.execute("INSERT INTO resales VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            self.db.execute("INSERT INTO resales (listing_id, reseller, bot, created) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
                             (listing_id, reseller, bot, int(time())))
+
+    def rename(self, listing_id, reseller, name, category, description, guide):
+        """The reseller's own name, brand, description and guide for a listing it resells; empty keeps the seller's."""
+        with self.db:
+            return self.db.execute("""
+                UPDATE resales SET name=?, category=?, description=?, guide=? WHERE listing_id=? AND reseller=?
+            """, (name or None, category or None, description or None, guide or None, listing_id, reseller)).rowcount == 1
+
+    def set_trust(self, listing_id, reseller, trust):
+        with self.db:
+            self.db.execute("UPDATE resales SET trust=? WHERE listing_id=? AND reseller=?", (int(bool(trust)), listing_id, reseller))
+
+    def guide(self, listing_id, reseller):
+        """The usage guide the reseller's buyer gets: the reseller's own, else the one the seller wrote."""
+        row = self.db.execute("""
+            SELECT r.guide, l.database, l.sku FROM resales AS r JOIN listings AS l ON l.id=r.listing_id
+            WHERE r.listing_id=? AND r.reseller=?
+        """, (listing_id, reseller)).fetchone()
+        if row is None or row["guide"]:
+            return row["guide"] if row else ""
+        path = Path(row["database"])
+        if row["database"] == SOURCE or not path.is_file():
+            return ""
+        with closing(ShopStore(path)) as store:
+            product = store.product(row["sku"])
+        return (product["guide"] or "") if product else ""
 
     def drop(self, listing_id, reseller):
         with self.db:
@@ -284,12 +504,16 @@ class Market:
     def history(self, account, limit=200):
         return self.db.execute("SELECT * FROM ledger WHERE account=? ORDER BY id DESC LIMIT ?", (account, limit)).fetchall()
 
-    def changes(self, reseller, days=14):
-        """What sellers changed in listings this account resells, newest first."""
+    def changes(self, reseller, days=14, limit=50):
+        """What sellers changed in listings this account resells, and those they took off the market, newest first."""
         return self.db.execute("""
-            SELECT c.*, l.name FROM changes AS c JOIN resales AS r ON r.listing_id=c.listing_id AND r.reseller=?
-            JOIN listings AS l ON l.id=c.listing_id WHERE c.created>? ORDER BY c.id DESC LIMIT 50
-        """, (reseller, int(time()) - days * 86400)).fetchall()
+            SELECT c.id, c.listing_id, c.note, c.created, c.kind, coalesce(c.name, l.name) AS name, coalesce(c.bot, l.bot) AS bot,
+                   l.database
+            FROM changes AS c LEFT JOIN listings AS l ON l.id=c.listing_id
+            WHERE c.created>? AND NOT coalesce(l.hidden, 0) AND (c.reseller=? OR (c.reseller IS NULL
+                AND EXISTS(SELECT 1 FROM resales AS r WHERE r.listing_id=c.listing_id AND r.reseller=?)))
+            ORDER BY c.id DESC LIMIT ?
+        """, (int(time()) - days * 86400, reseller, reseller, limit)).fetchall()
 
     def hold_settings(self):
         values = dict(self.db.execute("SELECT key, value FROM settings WHERE key IN ('hold_percent','hold_days')").fetchall())
@@ -311,7 +535,7 @@ class Market:
                 self.db.execute("DELETE FROM trusted WHERE account=?", (account,))
 
     def held(self, account):
-        return self.db.execute("SELECT coalesce(sum(amount), 0) FROM holds WHERE seller=? AND state='held'", (account,)).fetchone()[0]
+        return self.db.execute("SELECT coalesce(sum(amount - paid), 0) FROM holds WHERE seller=? AND state='held'", (account,)).fetchone()[0]
 
     def holds(self, seller=None, limit=200):
         where, params = ("AND seller=?", (seller,)) if seller is not None else ("", ())
@@ -322,7 +546,8 @@ class Market:
         """, (*params, limit)).fetchall()
 
     def release(self, reference=None, seller=None, *, due_only=False):
-        """Pay held money to sellers: one hold, all of a seller's, or (due_only) every hold whose time has come."""
+        """Pay held money to sellers: one hold, all of a seller's, or (due_only) every share whose time has come.
+        A hold over several months pays one share a month; releasing it by hand pays all that is left."""
         now = int(time())
         with self.transaction():
             rows = self.db.execute("""
@@ -330,9 +555,19 @@ class Market:
                 AND (NOT ? OR release_at<=?)
             """, (reference, reference, seller, seller, due_only, now)).fetchall()
             for row in rows:
-                self.db.execute("UPDATE holds SET state='released', settled=? WHERE reference=?", (now, row["reference"]))
-                self.db.execute("INSERT INTO ledger (account, kind, reference, delta, note, created) VALUES (?, 'sale', ?, ?, ?, ?)",
-                                (row["seller"], f"{row['reference']}:release", row["amount"], "Trả tiền giữ bảo hành", now))
+                done, release_at = row["done"], row["release_at"]
+                while done < row["months"] and (not due_only or release_at <= now):
+                    done += 1
+                    release_at += MONTH
+                paid = row["amount"] if done == row["months"] else row["amount"] * done // row["months"]
+                self.db.execute("""
+                    UPDATE holds SET done=?, paid=?, release_at=?, state=?, settled=? WHERE reference=?
+                """, (done, paid, release_at, "released" if done == row["months"] else "held", now, row["reference"]))
+                if paid > row["paid"]:
+                    suffix = "" if row["months"] == 1 else f":{done}"
+                    self.db.execute("INSERT INTO ledger (account, kind, reference, delta, note, created) VALUES (?, 'sale', ?, ?, ?, ?)",
+                                    (row["seller"], f"{row['reference']}:release{suffix}", paid - row["paid"],
+                                     "Trả tiền giữ bảo hành" if row["months"] == 1 else f"Giải ngân tiền hold kỳ {done}/{row['months']}", now))
         return len(rows)
 
     def refund_hold(self, reseller, code):
@@ -344,14 +579,15 @@ class Market:
             if row is None:
                 return 0
             self.db.execute("UPDATE holds SET state='refunded', settled=? WHERE reference=?", (now, reference))
+            left = row["amount"] - row["paid"]
             self.db.execute("INSERT INTO ledger (account, kind, reference, delta, note, created) VALUES (?, 'refund', ?, ?, ?, ?)",
-                            (reseller, f"warranty:{reference}", row["amount"], "Hoàn từ tiền giữ bảo hành", now))
-        return row["amount"]
+                            (reseller, f"warranty:{reference}", left, "Hoàn từ tiền giữ bảo hành", now))
+        return left
 
     def trades(self, account, limit=200):
         """This account's market purchases (as reseller) and sales (as seller), newest first."""
         return self.db.execute("""
-            SELECT t.*, h.amount AS held, h.state AS hold_state FROM trades AS t
+            SELECT t.*, h.amount - h.paid AS held, h.state AS hold_state FROM trades AS t
             LEFT JOIN holds AS h ON h.reference = t.reseller || ':' || t.code
             WHERE t.reseller=? OR t.seller=? ORDER BY t.created DESC, t.rowid DESC LIMIT ?
         """, (account, account, limit)).fetchall()
@@ -468,19 +704,24 @@ class Market:
                                 (row["account"], f"withdrawal-return:{withdrawal_id}", row["amount"],
                                  f"Hoàn lệnh rút #{withdrawal_id}" + (f" · {note}" if note else ""), now))
 
-    def stock(self, listing):
-        """Accounts the seller can still hand over: unsold, and not held by the seller's own paid orders."""
+    def supply(self, listing):
+        """(kind, accounts the seller can still hand over): unsold, and not held by the seller's own paid orders; inf for
+        a "manual" or "slot" product, which the seller hands over by hand."""
         if listing["database"] == SOURCE:
             product = self.source_products().get(listing["sku"])
-            return product.stock if product else 0
+            return (product.group, product.stock) if product else ("account", 0)
         path = Path(listing["database"])
         if not path.is_file():
-            return 0
+            return "account", 0
         with closing(ShopStore(path)) as store:
             row = store.product(listing["sku"])
-            if not row or not row["active"]:
-                return 0
-            return max(0, row["stock"] - BankOrders(store).reserved(OWN_PREFIX + listing["sku"], ("paid", "sending")))
+            if not row:
+                return "account", 0
+            if not row["active"]:
+                return row["kind"], 0
+            if row["kind"] in HANDMADE:
+                return row["kind"], inf
+            return row["kind"], max(0, row["stock"] - BankOrders(store).reserved(OWN_PREFIX + listing["sku"], ("paid", "sending")))
 
     def products(self, reseller, source=None):
         """What the reseller's bot lists: (product priced at the market price, listing).
@@ -488,18 +729,25 @@ class Market:
         A source product keeps its kind, purchase fields and live price from the source catalog (source: its products,
         else the saved catalog); its market price and minimum follow that price.
         """
-        found = {product.product_id: product for product in source} if source is not None else self.source_products()
-        if not self.source_settings()["key"]:
-            found = {}  # without the admin's key the bot cannot buy at the source
+        found = self.provider_products()
+        if self.source_settings()["key"]:  # without the admin's key the bot cannot buy at the main source
+            found = ({product.product_id: product for product in source} | found) if source is not None else self.source_products()
         result = []
         for listing in self.resold(reseller):
             product_id = MARKET_PREFIX + str(listing["id"])
             item = found.get(listing["sku"]) if listing["database"] == SOURCE else None
+            listing = dict(listing) | {"name": listing["own_name"] or listing["name"],
+                                       "description": listing["own_description"] or listing["description"],
+                                       "category": listing["own_category"] or listing["category"]}
             if listing["database"] != SOURCE:
-                product = SupplierProduct(product_id, listing["name"], "account", str(listing["price"]), "VND",
-                                          self.stock(listing), listing["description"])
+                kind, stock = self.supply(listing)
+                product = SupplierProduct(product_id, listing["name"], "slot" if kind == "slot" else "account", str(listing["price"]), "VND",
+                                          None if stock == inf else stock, listing["description"])
             elif item and (price := unit_price(item)):
-                product, listing = replace(item, product_id=product_id), dict(listing) | {"price": price, "min_price": price}
+                price = market_price(listing, price)  # the reseller's cost: the admin's price, never under the source's
+                product = replace(item, product_id=product_id, name=listing["own_name"] or item.name,
+                                  description=listing["own_description"] or item.description, amount=str(price))
+                listing |= {"price": price, "min_price": price}
             else:
                 product = SupplierProduct(product_id, listing["name"], "account", str(listing["price"]), "VND", 0,
                                           listing["description"])
@@ -510,7 +758,8 @@ class Market:
         """Buy a reseller's paid order from the seller.
 
         Returns the accounts handed over, or None when the order cannot be supplied; the reseller's wallet is then
-        refunded. Safe to call again for the same order after a crash or a locked database.
+        refunded. A "manual" or "slot" product returns WAITING until its seller hands it over (hand_over) or cancels it.
+        Safe to call again for the same order after a crash or a locked database.
         """
         code, quantity = job["code"], job["quantity"]
         reference = f"{reseller}:{code}"
@@ -522,34 +771,87 @@ class Market:
                 if listing is None or self.balance(reseller) < listing["price"] * quantity:
                     return None
                 cost = listing["price"] * quantity
+                manual = self.supply(listing)[1] == inf
                 self.db.execute("""
-                    INSERT INTO trades (reseller, code, listing_id, seller, database, sku, name, quantity, cost, state, created)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'taking', ?)
+                    INSERT INTO trades (reseller, code, listing_id, seller, database, sku, name, quantity, cost, state, created,
+                        manual, email)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'taking', ?, ?, ?)
                 """, (reseller, code, listing["id"], listing["seller"], listing["database"], listing["sku"], listing["name"],
-                      quantity, cost, now))
+                      quantity, cost, now, manual, slot_email(job)))
                 self.db.execute("INSERT INTO ledger (account, kind, reference, delta, created) VALUES (?, 'purchase', ?, ?, ?)",
                                 (reseller, reference, -cost, now))
                 trade = self.db.execute("SELECT * FROM trades WHERE reseller=? AND code=?", (reseller, code)).fetchone()
             elif trade["state"] != "taking":
                 return trade["delivery"]
+            if trade["manual"]:
+                return WAITING
         delivery = take_accounts(trade, now)
         with self.transaction():
-            if delivery is None:
-                self.db.execute("INSERT INTO ledger (account, kind, reference, delta, created) VALUES (?, 'refund', ?, ?, ?)",
-                                (reseller, reference, trade["cost"], now))
-            else:
-                # Part of the sale is kept for the warranty period unless the operator trusts the seller.
-                hold = self.hold_settings()
-                held = 0 if trade["seller"] in self.trusted() else trade["cost"] * hold["percent"] // 100
-                if trade["cost"] - held:
-                    self.db.execute("INSERT INTO ledger (account, kind, reference, delta, created) VALUES (?, 'sale', ?, ?, ?)",
-                                    (trade["seller"], reference, trade["cost"] - held, now))
-                if held:
-                    self.db.execute("INSERT INTO holds (reference, seller, amount, release_at) VALUES (?, ?, ?, ?)",
-                                    (reference, trade["seller"], held, now + hold["days"] * 86400))
-            self.db.execute("UPDATE trades SET state=?, delivery=? WHERE reseller=? AND code=?",
-                            ("failed" if delivery is None else "done", delivery, reseller, code))
+            self.settle(trade, delivery, now)
         return delivery
+
+    def settle(self, trade, delivery, now):
+        """Close a 'taking' trade inside a transaction: pay the seller for the delivery, or refund the reseller."""
+        reference = f"{trade['reseller']}:{trade['code']}"
+        if delivery is None:
+            self.db.execute("INSERT INTO ledger (account, kind, reference, delta, created) VALUES (?, 'refund', ?, ?, ?)",
+                            (trade["reseller"], reference, trade["cost"], now))
+        else:
+            # Part of the sale is kept for the warranty period unless the operator or this reseller trusts the seller.
+            hold = self.hold_settings()
+            resale = self.db.execute("SELECT trust FROM resales WHERE listing_id=? AND reseller=?",
+                                     (trade["listing_id"], trade["reseller"])).fetchone()
+            trusted = trade["seller"] in self.trusted() or bool(resale and resale["trust"])
+            held = 0 if trusted else trade["cost"] * hold["percent"] // 100
+            if trade["cost"] - held:
+                self.db.execute("INSERT INTO ledger (account, kind, reference, delta, created) VALUES (?, 'sale', ?, ?, ?)",
+                                (trade["seller"], reference, trade["cost"] - held, now))
+            if held:
+                # A product that lasts several months pays its hold out a share a month; otherwise all after the hold days.
+                months = term_months(trade["name"])
+                self.db.execute("INSERT INTO holds (reference, seller, amount, release_at, months) VALUES (?, ?, ?, ?, ?)",
+                                (reference, trade["seller"], held, now + (MONTH if months > 1 else hold["days"] * 86400), months))
+        self.db.execute("UPDATE trades SET state=?, delivery=? WHERE reseller=? AND code=?",
+                        ("failed" if delivery is None else "done", delivery, trade["reseller"], trade["code"]))
+
+    def waiting(self, seller):
+        """This seller's "manual" and "slot" orders from resellers, waiting to be handed over by hand, oldest first."""
+        return self.db.execute("""
+            SELECT * FROM trades WHERE seller=? AND state='taking' AND manual ORDER BY created, rowid
+        """, (seller,)).fetchall()
+
+    def new_waiting(self, seller):
+        """The waiting orders the seller has not been told about yet, each returned once."""
+        with self.transaction():
+            rows = [row for row in self.waiting(seller) if not row["told"]]
+            self.db.executemany("UPDATE trades SET told=1 WHERE reseller=? AND code=?", [(row["reseller"], row["code"]) for row in rows])
+        return rows
+
+    def hand_over(self, seller, reseller, code, delivery):
+        """The seller hands a waiting order over (delivery text), or cancels it (None: the reseller is
+        refunded). The reseller's bot then finishes its customer's order. False when it no longer waits."""
+        with self.transaction():
+            trade = self.db.execute("""
+                SELECT * FROM trades WHERE seller=? AND reseller=? AND code=? AND state='taking' AND manual
+            """, (seller, reseller, code)).fetchone()
+            if trade is None:
+                return False
+            self.settle(trade, delivery, int(time()))
+        return True
+
+
+def slot_email(job):
+    """The email a slot order is for, or "" for any other order."""
+    return json.loads(job.get("purchase_data") or "{}").get("customer_email", "")
+
+
+def term_months(name):
+    """How many months a product lasts, read from its name ("12 Tháng", "1 năm", "3 months"); 1 when it does not say."""
+    match = re.search(r"(?<![\d-])(\d+)\s*(tháng|thang|months?|năm|nam|years?)\b", name or "", re.IGNORECASE)
+    if not match:
+        return 1
+    count = int(match[1]) * (12 if match[2].lower() in ("năm", "nam", "year", "years") else 1)
+    return min(max(count, 1), 36)
 
 
 def take_accounts(trade, now):

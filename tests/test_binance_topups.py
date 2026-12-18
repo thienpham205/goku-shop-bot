@@ -28,11 +28,12 @@ class BinanceTopupTests(TestCase):
         self.addCleanup(directory.cleanup)
         self.store = ShopStore(Path(directory.name) / "shop.sqlite3")
         self.addCleanup(self.store.close)
-        self.orders = BankOrders(self.store)
+        # Binance top-ups belong to the Global bot, whose wallets hold USDT cents.
+        self.orders = BankOrders(self.store, "usdt", 25_000)
         self.binance = BinanceTopups("fake-key", "fake-secret", "12345678", True, 25_000)
         self.chat = {"id": 101, "type": "private"}
         self.api = TelegramWithMessageIds()
-        settings = Settings("fake", frozenset(), "Shop", None, "", True, binance=self.binance)
+        settings = Settings("fake", frozenset(), "Shop", None, "", True, binance=self.binance, region="global")
         self.bot = ShopBot(self.api, self.store, settings, "ExampleBot", executor=InlineExecutor(), bank_orders=self.orders)
 
     def click(self, data):
@@ -87,9 +88,36 @@ class BinanceTopupTests(TestCase):
             self.bot.process_bank_work()
             self.bot.process_bank_work()
             self.orders.record_topup(row["code"], binance_transfer_for(self.binance, row), channel="binance_pay")
-        self.assertEqual(self.orders.balance(101), row["amount"])
+        self.assertEqual(self.orders.balance(101), row["crypto_units"] * 100 // 1_000_000)  # the USDT sent, in cents
+        self.assertEqual(self.orders.balance(101), 550)
         self.assertEqual(self.orders.topup(row["code"], 101)["state"], "credited")
         self.assertIn("Đã cộng ví", self.api.sent("sendMessage")[-1]["text"])
+        self.assertIn("5.50 USDT", self.api.sent("sendMessage")[-1]["text"])
+
+    def test_an_order_id_the_buyer_sends_matches_a_payment_without_the_odd_digits(self):
+        row = self.orders.create_crypto_topup(101, 4_000_000, "binance_pay", "12345678", self.binance.rate)
+        self.bot.wallet(101)  # the unpaid quote shows when it closes by itself
+        self.assertIn("Chờ chuyển khoản · hạn ", str(self.api.sent("sendMessage")[-1]["reply_markup"]))
+        self.bot.send_crypto_topup(101, row)
+        self.assertIn(f"wo:{row['code']}", str(self.api.sent("sendMessage")[-1]["reply_markup"]))
+        payment = {"amount": "4", "currency": "USDT", "orderType": "C2C", "transactionId": "PAYORDER777",
+                   "transactionTime": row["created"] * 1000, "receiverInfo": {"binanceId": "12345678"}}
+        with patch.object(self.binance, "history", return_value=[payment]):
+            self.assertIsNone(binance_transfer_for(self.binance, row))  # 4 USDT alone cannot say whose it is
+            self.click(f"wo:{row['code']}")
+            self.assertTrue(self.api.sent("sendMessage")[-1]["reply_markup"]["force_reply"])
+            self.bot.update({"message": {"chat": self.chat, "text": "bad id!"}})
+            self.assertIn("chưa đúng", self.api.sent("sendMessage")[-1]["text"])
+            self.assertEqual(self.orders.set_topup_reference(row["code"], 102, "PAYORDER777"), 0)  # not their top-up
+            self.bot.update({"message": {"chat": self.chat, "text": "PAYORDER777"}})
+            self.assertIn("PAYORDER777", self.api.sent("sendMessage")[-1]["text"])
+            self.bot.process_bank_work()
+            self.bot.process_bank_work()
+        self.assertEqual((self.orders.topup(row["code"], 101)["state"], self.orders.balance(101)), ("credited", 400))
+        short = self.orders.create_crypto_topup(101, 4_000_000, "binance_pay", "12345678", self.binance.rate)
+        self.orders.set_topup_reference(short["code"], 101, "OTHER1")
+        with patch.object(self.binance, "history", return_value=[payment | {"amount": "3.99", "transactionId": "OTHER1"}]):
+            self.assertIsNone(binance_transfer_for(self.binance, self.orders.topup(short["code"], 101)))  # less than the credit
 
     def test_bep20_requires_exact_confirmed_deposit_and_late_transfer_still_credits_quote(self):
         address = "0x1234567890123456789012345678901234567890"
@@ -109,4 +137,26 @@ class BinanceTopupTests(TestCase):
         self.assertEqual(self.orders.topup(row["code"], 101)["state"], "pending")
         self.orders.record_topup(row["code"], transfer, channel="binance_bep20")
         self.assertEqual(self.orders.topup(row["code"], 101)["state"], "credited")
-        self.assertEqual(self.orders.balance(101), row["amount"])
+        self.assertEqual(self.orders.balance(101), 200)
+
+    @patch("app.services.payments.binance.build_opener")
+    def test_trc20_uses_the_tron_address_and_only_tron_deposits_to_it(self, opener):
+        tron = BinanceTopups("fake-key", "fake-secret", "12345678", False, 25_000, True)
+        self.assertTrue(tron.ready("binance_trc20"))
+        self.assertFalse(tron.ready("binance_bep20"))
+        self.assertFalse(self.binance.ready("binance_trc20"))
+        address = "TXyZ" + "a1B2c3" * 5
+        opener.return_value.open.side_effect = [
+            BytesIO(b'[{"coin":"USDT","networkList":[{"network":"TRX","depositEnable":true,"depositDust":"1"}]}]'),
+            BytesIO(f'{{"coin":"USDT","tag":"","address":"{address}"}}'.encode()),
+        ]
+        with patch.object(tron, "history", return_value=[]):
+            self.assertEqual(tron.destination("binance_trc20"), (address, 1_000_000))  # TRON keeps its letter case
+        self.assertEqual(parse_qs(urlsplit(opener.return_value.open.call_args.args[0].full_url).query)["network"], ["TRX"])
+        row = self.orders.create_crypto_topup(101, 3_000_000, "binance_trc20", address, tron.rate)
+        data = {"amount": usdt_label(row["crypto_units"]).split()[0], "coin": "USDT", "network": "TRX", "status": 1,
+                "transferType": 0, "address": address, "txId": "c" * 64, "insertTime": row["created"] * 1000}
+        with patch.object(tron, "history", return_value=[data | {"network": "BSC"}, data | {"address": address.lower()}]):
+            self.assertIsNone(binance_transfer_for(tron, row))
+        with patch.object(tron, "history", return_value=[data]):
+            self.assertEqual(binance_transfer_for(tron, row)[0], "binance_trc20:" + "c" * 64)

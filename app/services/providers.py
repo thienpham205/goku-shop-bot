@@ -1,0 +1,489 @@
+"""The admin's other sources: reseller APIs read for their balance and catalog. Each answers in its own shape; this
+reads them all into one: a balance in the provider's money and products as sku, name, stock and unit price.
+
+Buying follows each source's own order rules: an answer that does not
+clearly say delivered, pending or refused is never bought again unless the source promises the same reference
+returns the first order.
+"""
+
+import json
+from math import ceil
+import re
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Callable
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, build_opener
+
+from app.services.supplier import CatalogError, Fulfillment, NoRedirect
+
+
+@dataclass(frozen=True)
+class Provider:
+    name: str
+    base: str
+    header: str  # "Authorization" sends "Bearer <key>"; any other header sends the key as is
+    currency: str
+    balance_path: str
+    products_path: str
+    balance: Callable[[dict], object]
+    products: Callable[[dict], list]
+    ok: Callable[[dict], bool] = lambda data: isinstance(data, dict)
+
+
+def amount(value):
+    """A non-negative price or balance as Decimal, or None when the provider sent something else."""
+    try:
+        number = Decimal(str(value).strip()) if isinstance(value, (int, float, Decimal, str)) and not isinstance(value, bool) else None
+    except InvalidOperation:
+        return None
+    if number is None or not number.is_finite() or not 0 <= number < 10**12:
+        return None
+    return Decimal(format(round(number, 6).normalize(), "f"))  # a source can send 8.560000000000006
+
+
+def vnd_price(price, currency, rate):
+    """A source price in whole VND, rounded up so the source never costs more; USD counts as USDT. None without a rate."""
+    price = amount(price)
+    return ceil(price if currency == "VND" else price * rate) or None if price is not None else None
+
+
+def stock(value):
+    """A stock count; None means the provider sets no limit."""
+    if value is None:
+        return None
+    number = amount(value)
+    return int(number) if number is not None else 0
+
+
+def item(sku, name, count, price):
+    return {"sku": str(sku), "name": " ".join(str(name or "").split())[:180], "stock": count, "price": amount(price)}
+
+
+def items(data, *keys):
+    """The product list under keys (data itself when keys is empty), or a CatalogError."""
+    for key in keys:
+        data = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(data, list):
+        raise CatalogError("Nguồn không trả về danh sách sản phẩm.")
+    return [product for product in data if isinstance(product, dict)]
+
+
+def khommo_items(data):
+    # the list sits in data, or in data.products / data.items
+    data = data.get("data", data)
+    return items(data.get("products", data.get("items")) if isinstance(data, dict) else data)
+
+
+PROVIDERS = {
+    "sson": Provider(
+        "Em store (SSON)", "https://ssondigitalworks.online/api/reseller", "Authorization", "USDT",
+        "?action=balance", "?action=products",
+        lambda data: (data.get("reseller") or {}).get("balance"),
+        lambda data: [item(p["id"], re.sub(r"\{pe:\d+\}", "", str(p.get("name") or "")), p.get("stock"), p.get("price"))
+                      for p in items(data, "products")],
+        ok=lambda data: isinstance(data, dict) and bool(data.get("ok"))),
+    "cupponhub": Provider(
+        "Cuppon'sHub", "https://cupponhub.shop/reseller/api/", "X-API-Key", "USDT",
+        "?action=balance", "?action=products",
+        lambda data: data.get("balance_usdt"),
+        lambda data: [item(p["key"], p.get("name"), p.get("stock"), p.get("price_usdt_from")) for p in items(data, "products")],
+        ok=lambda data: isinstance(data, dict) and bool(data.get("ok"))),
+    "ozoraaastore": Provider(
+        "ozoraaastore", "https://api.ozoraaastore.com/api/reseller/v1", "X-API-Key", "USDT",
+        "/balance", "/products",
+        lambda data: (data.get("data") or {}).get("balance_usdt"),
+        lambda data: [item(p["id"], p.get("name_en") or p.get("name"), p.get("stock"), p.get("price_usdt")) for p in items(data, "data")],
+        ok=lambda data: isinstance(data, dict) and data.get("success") is True),
+    "khommo": Provider(
+        "KhoMMO Market", "https://api.khommo.vn/api/partner/v1", "Authorization", "VND",
+        "/me", "/products?page=1&limit=500",
+        lambda data: (((data.get("data") or data).get("user") or data.get("data") or data).get("wallet") or {}).get("vnd"),
+        lambda data: [item(p["id"], p.get("name"), p.get("stock") if p.get("inStock", True) else 0, p.get("priceVnd"))
+                      for p in khommo_items(data)],
+        ok=lambda data: isinstance(data, dict) and data.get("ok") is not False),
+    "lojinha": Provider(
+        "lojinha", "https://api.cmpdr.dev/v1", "Authorization", "USD",
+        "/balance", "/catalog/products",
+        lambda data: data.get("balance"),
+        lambda data: [item(p["id"], p.get("name"), (p.get("stock") or {}).get("count") if (p.get("stock") or {}).get("inStock", True) else 0,
+                           p.get("price")) for p in items(data, "data")]),
+    "vexoran": Provider(
+        "Vexoran", "https://api.vexoran.app", "Authorization", "USDT",
+        "?action=balance", "?action=products",
+        lambda data: data.get("balance"),
+        # products only a person can deliver cannot be bought through the API
+        lambda data: [item(p["id"], p.get("name"), p.get("stock"), p.get("price")) for p in items(data, "products")
+                      if p.get("api_orderable") is not False]),
+    "chipiti": Provider(
+        "chipiti", "https://telebot-sale.pod1click.workers.dev/api/v1", "Authorization", "VND",
+        "/me", "/products",
+        lambda data: data.get("balance"),
+        lambda data: [item(p["id"], p.get("name"), p.get("stock"), p.get("price")) for p in items(data, "products")
+                      if (p.get("minQty") or 1) <= 1]),  # the bots sell single units
+    "silvex": Provider(
+        "Silvex-AI", "https://silvex-ai.com/api/public/reseller", "x-api-key", "USD",
+        "/balance", "/products",
+        lambda data: data.get("balance"),
+        # goods delivered by hand say stock 0 with unlimited: that is not sold out
+        lambda data: [item(p["id"], p.get("title"), None if p.get("unlimited") else p.get("stock"), p.get("price"))
+                      for p in items(data, "products")],
+        ok=lambda data: isinstance(data, dict) and data.get("ok") is not False),
+}
+
+
+class Unclear(Exception):
+    """An answer that does not clearly say delivered, still pending or no order: the order may exist."""
+
+
+def call(kind, key, path, body=None, headers=None):
+    """(HTTP status, JSON or None) of one call; raises Unclear when no answer came back at all."""
+    provider = PROVIDERS[kind]
+    value = key if provider.header != "Authorization" else f"Bearer {key}"
+    request = Request(provider.base + path, data=None if body is None else json.dumps(body).encode(),
+                      headers={provider.header: value, "Accept": "application/json", "User-Agent": "Mozilla/5.0",
+                               **({"Content-Type": "application/json"} if body is not None else {}), **(headers or {})})
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=30) as response:
+            status, raw = response.status, response.read(20_000_000)
+    except HTTPError as error:
+        with error:
+            status, raw = error.code, error.read(64_000)
+    except (URLError, OSError, ValueError) as error:
+        raise Unclear(f"{provider.name} không trả lời ({type(error).__name__}).") from None
+    try:
+        return status, json.loads(raw, parse_float=Decimal)
+    except ValueError:
+        return status, None
+
+
+def read(kind, key, path):
+    provider = PROVIDERS[kind]
+    if not key:
+        raise CatalogError("Chưa lưu khóa API của nguồn này.", credentials_invalid=True)
+    try:
+        status, data = call(kind, key, path)
+    except Unclear as error:
+        raise CatalogError(str(error)) from None
+    if status != 200:
+        raise CatalogError(f"{provider.name} trả về HTTP {status}.", credentials_invalid=status in {401, 403})
+    if data is None or not provider.ok(data):
+        raise CatalogError(f"{provider.name} trả lời không thành công.")
+    return data
+
+
+def fetch(kind, key):
+    """The provider's balance (Decimal, its own money) and products, read now with the admin's key."""
+    provider = PROVIDERS[kind]
+    balance = fetch_balance(kind, key)
+    try:
+        products = provider.products(read(kind, key, provider.products_path))
+        page = 1
+        while kind == "khommo" and len(products) == page * 500 and page < 20:
+            page += 1
+            products += provider.products(read(kind, key, f"/products?page={page}&limit=500"))
+    except (KeyError, AttributeError, TypeError):
+        raise CatalogError(f"Danh mục của {provider.name} không đúng định dạng.") from None
+    unique = {product["sku"]: product for product in products if product["sku"] and product["name"]}
+    return balance, sorted(unique.values(), key=lambda product: product["name"].casefold())
+
+
+def fetch_balance(kind, key):
+    try:
+        return amount(PROVIDERS[kind].balance(read(kind, key, PROVIDERS[kind].balance_path)))
+    except (KeyError, AttributeError, TypeError):
+        raise CatalogError(f"Số dư của {PROVIDERS[kind].name} không đúng định dạng.") from None
+
+
+# Buying. Each answer becomes ("delivered", order code, [lines]), ("pending", order code) or ("refused", why);
+# anything else raises Unclear, and the order is never bought twice from it.
+
+# Sources where sending the same reference again returns the first order instead of buying again.
+IDEMPOTENT = {"sson", "cupponhub", "ozoraaastore", "lojinha", "vexoran", "chipiti"}
+# Sources that find an order by our own reference, so a lost answer is looked up before anything is sent again.
+FINDS_BY_REFERENCE = {"ozoraaastore", "lojinha", "vexoran", "chipiti"}
+DONE = {"completed", "complete", "success", "succeeded", "delivered", "done"}
+WAITING = {"pending", "processing", "queued", "in_progress", "waiting", "delivering", "needs_admin"}
+
+
+def lines(content):
+    """Delivered goods as one line per account or code; an object without any known field gives nothing."""
+    if isinstance(content, list):
+        return [line for value in content for line in lines(value)]
+    if isinstance(content, dict):
+        whole = next((content[k] for k in ("content", "value", "data", "account", "text", "raw") if content.get(k)), None)
+        if whole is not None:
+            return lines(whole)
+        parts = [f"{k}: {content[k]}" for k in ("email", "username", "user", "login", "password", "code", "key", "link", "url")
+                 if content.get(k) and isinstance(content[k], (str, int))]
+        return [" | ".join(parts)] if parts else []
+    if not isinstance(content, (str, int, Decimal)) or isinstance(content, bool):
+        return []
+    text = str(content).strip()
+    if len(text) > 1 and text[0] == text[-1] == '"':
+        text = text[1:-1]  # Cuppon'sHub can wrap a value in literal quotes
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def generic_order(data):
+    """SSON and Cuppon'sHub: the order, its status and goods under one of the usual names."""
+    order = data.get("order") or data.get("data") or data if isinstance(data, dict) else None
+    if not isinstance(order, dict) or data.get("ok") is False:
+        raise Unclear("Phản hồi đặt hàng chưa nhận dạng được.")
+    code = order.get("id") or order.get("order_id") or data.get("order_id")
+    status = str(order.get("status") or data.get("status") or "").lower()
+    goods = next((found for k in ("delivered", "delivery", "delivery_items", "items", "content", "accounts", "codes",
+                                  "keys", "data", "details") if order.get(k) is not None and (found := lines(order[k]))), [])
+    if code and status in WAITING:
+        return "pending", str(code)
+    if code and goods and status not in {"failed", "cancelled", "canceled", "refunded"}:
+        return "delivered", str(code), goods
+    raise Unclear("Phản hồi đặt hàng chưa nhận dạng được.")
+
+
+def ozora_order(data):
+    order = data.get("data") if isinstance(data, dict) and data.get("success") is True else None
+    code, status = (order or {}).get("order_code"), str((order or {}).get("status") or "")
+    if code and status == "COMPLETED":
+        goods = [f"{field.get('label') or 'Tài khoản'}: {field.get('value')}" if field.get("label") else str(field.get("value"))
+                 for item in order.get("items") or [] if isinstance(item, dict)
+                 for field in (item.get("fields") or [{"value": item.get("raw")}]) if isinstance(field, dict) and field.get("value")]
+        if goods:
+            return "delivered", str(code), goods
+    if code and status in {"PROCESSING", "NEEDS_ADMIN"}:
+        return "pending", str(code)
+    raise Unclear(f"Đơn {code or '?'} ở trạng thái {status or '?'}: cần đối soát.")
+
+
+def khommo_order(data):
+    order = (data.get("data") or {}).get("order") or data.get("data") or data.get("order") if isinstance(data, dict) else None
+    code = (order or {}).get("orderNo") or (order or {}).get("order_no")
+    status = str((order or {}).get("status") or "").lower()
+    if code and data.get("ok") is not False:
+        if status in DONE:
+            goods = next((found for k in ("deliveryContent", "delivery", "deliveredItems", "accounts", "content", "codes", "keys")
+                          if order.get(k) is not None and (found := lines(order[k]))), [])
+            if goods:
+                return "delivered", str(code), goods
+        if status in WAITING:
+            return "pending", str(code)
+    raise Unclear(f"Đơn KhoMMO ở trạng thái {status or '?'}: cần đối soát.")
+
+
+def lojinha_order(data):
+    code = data.get("orderCode") if isinstance(data, dict) and data.get("ok") is True else None
+    if code and data.get("status") == "COMPLETED":
+        goods = [line for entry in (data.get("lines") if isinstance(data.get("lines"), list) else [data.get("delivery")])
+                 if isinstance(entry, dict) for line in lines(entry.get("content"))]
+        if goods:
+            return "delivered", str(code), goods
+    raise Unclear(f"Đơn lojinha {code or '?'} ở trạng thái {(data or {}).get('status', '?')}: cần đối soát.")
+
+
+def vexoran_order(order):
+    code = (order or {}).get("order_id") if isinstance(order, dict) else None
+    if code and order.get("status") == "delivered" and isinstance(order.get("data"), str) and not order.get("delivery_files"):
+        goods = lines(order["data"]) + ([f"Hướng dẫn: {order['delivery_instructions']}"] if order.get("delivery_instructions") else [])
+        if goods:
+            return "delivered", str(code), goods
+    raise Unclear(f"Đơn Vexoran {code or '?'} ở trạng thái {(order or {}).get('status', '?')}: cần đối soát.")
+
+
+def chipiti_order(order):
+    code, status = ((order or {}).get("code"), str((order or {}).get("status") or "")) if isinstance(order, dict) else (None, "")
+    if code and status == "delivered" and isinstance(order.get("items"), list) and (goods := lines(order["items"])):
+        return "delivered", str(code), goods
+    if code and status in {"pending", "delivering"}:
+        return "pending", str(code)
+    if code and status in {"failed", "expired"}:  # documented: never charged, or refunded
+        return "refused", f"Đơn {code} {status}"
+    raise Unclear(f"Đơn chipiti {code or '?'} ở trạng thái {status or '?'}: cần đối soát.")
+
+
+def silvex_order(data):
+    order = (data.get("order") or data) if isinstance(data, dict) else {}
+    code = order.get("orderId") or order.get("id")
+    status = str(order.get("status") or "").lower()
+    if code and data.get("ok") is not False:
+        goods = [line for entry in order.get("delivered") or [] for line in lines(entry if not isinstance(entry, dict) else entry.get("content"))]
+        if status in {"completed", "delivered"} and goods:
+            return "delivered", str(code), goods
+        if status in {"completed", "delivered", "pending", "processing"}:
+            return "pending", str(code)  # the order exists: look it up again
+    raise Unclear(f"Đơn Silvex-AI ở trạng thái {status or '?'}: cần đối soát.")
+
+
+def error_code(data):
+    if not isinstance(data, dict):
+        return ""
+    error = data.get("error")
+    return str(error.get("code") if isinstance(error, dict) else error or "")
+
+
+def purchase(kind, key, sku, quantity, reference):
+    """Buy at the source. Returns delivered / pending / refused, or raises Unclear when the order may exist."""
+    number = int(sku) if sku.isdigit() else sku
+    if kind == "sson":
+        status, data = call(kind, key, "?action=order", {"product_id": number, "quantity": quantity, "external_order_id": reference})
+        if 400 <= status < 500 and status not in {408, 409, 429}:
+            return "refused", f"HTTP {status}"
+        return generic_order(data) if status in {200, 201} else unclear(status)
+    if kind == "cupponhub":
+        status, data = call(kind, key, "?action=purchase", {"product": sku, "quantity": quantity}, {"Idempotency-Key": reference})
+        if status in {400, 401, 402, 404, 413, 422} or (status == 409 and "idempot" not in error_code(data).lower()):
+            return "refused", f"HTTP {status} {error_code(data)}".strip()
+        return generic_order(data) if status in {200, 201} else unclear(status)
+    if kind == "ozoraaastore":
+        status, data = call(kind, key, "/orders", {"product_id": number, "quantity": quantity, "ref": reference})
+        if status in {400, 401, 402, 404, 409}:
+            return "refused", f"HTTP {status} {error_code(data)}".strip()
+        return ozora_order(data) if status in {200, 201, 202} else unclear(status)
+    if kind == "khommo":
+        status, data = call(kind, key, "/orders", {"productId": sku, "quantity": quantity, "paymentMode": "VND"})
+        if status in {400, 401, 404}:
+            return "refused", f"HTTP {status} {error_code(data)}".strip()
+        return khommo_order(data) if status in {200, 201} else unclear(status)
+    if kind == "lojinha":
+        status, data = call(kind, key, "/orders", {"productId": number, "quantity": quantity, "externalOrderId": reference})
+        if error_code(data) in {"INVALID_API_KEY", "API_KEY_EXPIRED", "USER_BLOCKED", "PRODUCT_NOT_FOUND", "OUT_OF_STOCK",
+                                "INVALID_QUANTITY", "INSUFFICIENT_BALANCE"}:
+            return "refused", error_code(data)
+        return lojinha_order(data) if status in {200, 201} else unclear(status)
+    if kind == "vexoran":
+        status, data = call(kind, key, "?action=order", {"product_id": sku, "quantity": quantity, "external_order_id": reference})
+        if status == 200:
+            return vexoran_order(data)
+        data = data if isinstance(data, dict) else {}
+        reason = str(data.get("reason") or "")
+        if status in {400, 401, 402, 403, 404, 422} or (status == 409 and reason in {"out_of_stock", "insufficient_stock"}):
+            return "refused", f"HTTP {status} {error_code(data)}".strip()
+        if data.get("refund") in {"refunded", "processing"} and data.get("error") in {"Upstream delivery failed", "Stock allocation failed"}:
+            return "refused", f"Đơn {data.get('order_id', '?')} đã hủy và hoàn tiền"
+        if data.get("order_id"):
+            return "pending", str(data["order_id"])  # e.g. waiting for the source's support: never send it again
+        return unclear(status)
+    if kind == "chipiti":
+        status, data = call(kind, key, "/orders", {"productId": sku, "qty": quantity, "requestId": reference})
+        if status in {200, 201, 202}:
+            return chipiti_order((data or {}).get("order"))
+        if 400 <= status < 500 and error_code(data) in {"invalid_request", "unauthorized", "insufficient_balance", "key_disabled",
+                                                        "product_not_found", "order_failed", "out_of_stock", "qty_range",
+                                                        "payload_too_large"}:
+            return "refused", error_code(data)
+        return unclear(status)
+    if kind == "silvex":
+        status, data = call(kind, key, "/order", {"productId": sku, "qty": quantity})
+        if status in {400, 401, 404}:
+            return "refused", f"HTTP {status} {error_code(data)}".strip()
+        return silvex_order(data) if status in {200, 201} else unclear(status)
+    raise ValueError(kind)
+
+
+def unclear(status):
+    raise Unclear(f"Nguồn trả về HTTP {status}: chưa biết đơn đã tạo hay chưa.")
+
+
+def lookup(kind, key, reference, code):
+    """Find an order again: by its code once the source gave one, else by our reference. Returns delivered / pending
+    / refused, ("missing",) when the source says no order has our reference, or raises Unclear."""
+    if kind == "sson":
+        raise ValueError(kind)  # no lookup: sending the same reference again is the documented way
+    if kind == "cupponhub":
+        status, data = call(kind, key, "?" + urlencode({"action": "order", "order_id": code}))
+        return generic_order(data) if status == 200 else unclear(status)
+    if kind == "ozoraaastore":
+        status, data = call(kind, key, "/orders/" + quote(reference, safe=""))
+        if status == 404 and error_code(data) == "ORDER_NOT_FOUND":
+            return ("missing",)
+        return ozora_order(data) if status == 200 else unclear(status)
+    if kind == "khommo":
+        status, data = call(kind, key, "/orders/" + quote(code, safe=""))
+        return khommo_order(data) if status == 200 else unclear(status)
+    if kind == "lojinha":
+        if not code:
+            status, data = call(kind, key, "/orders?" + urlencode({"externalOrderId": reference}))
+            found = (data or {}).get("data") if status == 200 and isinstance(data, dict) else None
+            if not isinstance(found, list) or any(not isinstance(row, dict) or row.get("externalOrderId") != reference for row in found):
+                raise Unclear("Không lọc được đơn lojinha theo mã của mình: cần đối soát.")
+            if not found:
+                return ("missing",)
+            code = str(found[0].get("orderCode"))
+        status, data = call(kind, key, "/orders/" + quote(code, safe=""))
+        return lojinha_order(data) if status == 200 else unclear(status)
+    if kind == "vexoran":
+        for page in range(10):  # 60 calls a minute per key: stay well inside it
+            status, data = call(kind, key, "?" + urlencode({"action": "orders", "limit": 100, "offset": page * 100}))
+            orders = (data or {}).get("orders") if status == 200 and isinstance(data, dict) else None
+            if not isinstance(orders, list):
+                return unclear(status)
+            hit = next((row for row in orders if isinstance(row, dict) and (row.get("external_order_id") == reference
+                                                                            or (code and row.get("order_id") == code))), None)
+            if hit:
+                return vexoran_order(hit)
+            if len(orders) < 100:
+                if code:
+                    raise Unclear(f"Không thấy đơn {code} trong lịch sử Vexoran.")
+                return ("missing",)
+        raise Unclear("Không thấy đơn trong 1.000 đơn Vexoran gần nhất: cần đối soát.")
+    if kind == "chipiti":
+        path = "/orders/" + quote(code, safe="") if code else "/orders?" + urlencode({"requestId": reference})
+        status, data = call(kind, key, path)
+        if status == 404 and error_code(data) == "order_not_found" and not code:
+            return ("missing",)
+        order = (data or {}).get("order") if isinstance(data, dict) else None
+        if status != 200 or (not code and (order or {}).get("requestId") != reference):
+            return unclear(status)
+        return chipiti_order(order)
+    if kind == "silvex":
+        status, data = call(kind, key, "/orders/" + quote(code, safe=""))
+        return silvex_order(data) if status == 200 else unclear(status)
+    raise ValueError(kind)
+
+
+def outcome(result, quantity):
+    if result[0] == "delivered":
+        # fewer lines than units is a short delivery: a person looks at it
+        return Fulfillment("fulfilled" if len(result[2]) >= quantity else "review", "\n".join(result[2]), result[1][:100])
+    if result[0] == "pending":
+        return Fulfillment("supplier_pending", provider_code=result[1][:100], delay=120)
+    if result[0] == "refused":
+        return Fulfillment("rejected")
+    raise Unclear("Nguồn không còn thấy đơn.")
+
+
+def fulfill(kind, key, order, rate, test=False):
+    """Buy a paid order at a source, or follow it up. order["cost"] is what the reseller pays in VND: a source asking
+    more than that now refuses the order before any money moves. An answer that leaves it open whether an order
+    exists is only sent again where the source promises not to buy twice; elsewhere the operator checks it."""
+    if test:
+        return Fulfillment("fulfilled", "Đơn thử nghiệm.")
+    if not key:
+        return Fulfillment("review")
+    sku, quantity, reference = order["product_id"].split(":", 1)[1], order["quantity"], order["order_id"]
+    code, again = order.get("provider_code"), order["attempts"] > 1
+    try:
+        if order["state"] == "supplier_pending":
+            found = purchase(kind, key, sku, quantity, reference) if kind == "sson" else lookup(kind, key, reference, code)
+            return outcome(found, quantity)
+        if not again:
+            live = next((product for product in fetch(kind, key)[1] if product["sku"] == sku), None)
+            price = live and vnd_price(live["price"], PROVIDERS[kind].currency, rate)
+            if not price or price * quantity > order["cost"] or (live["stock"] is not None and live["stock"] < quantity):
+                return Fulfillment("rejected")
+        elif kind in FINDS_BY_REFERENCE:
+            found = lookup(kind, key, reference, None)
+            if found[0] != "missing":
+                return outcome(found, quantity)
+        elif kind not in IDEMPOTENT:
+            return Fulfillment("review")  # the bot stopped while buying: the first order may exist
+        found = purchase(kind, key, sku, quantity, reference)
+        if found[0] == "refused" and again and kind not in FINDS_BY_REFERENCE:
+            return Fulfillment("review")  # e.g. no balance left because the first, unanswered order took it
+        return outcome(found, quantity)
+    except CatalogError:
+        return Fulfillment("queued", delay=60)  # only the price check raises this: nothing was bought
+    except (Unclear, KeyError, AttributeError, TypeError, ValueError):
+        if order["state"] == "supplier_pending":
+            return Fulfillment("supplier_pending", provider_code=code, delay=300)
+        return Fulfillment("sending", delay=60) if kind in IDEMPOTENT else Fulfillment("review")

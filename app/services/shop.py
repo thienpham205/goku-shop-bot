@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import contextmanager
+from secrets import token_urlsafe
 from time import time
 from uuid import uuid4
 
@@ -8,7 +9,14 @@ RESERVATION_SECONDS = 20 * 60
 INVOICE_SECONDS = 30 * 60
 
 
+# Kinds sold without inventory: the shop hands each paid order over by hand.
+HANDMADE = ("slot", "manual")
+VN_BOT, GLOBAL_BOT = 1, 2  # bot_customers.bots flags and broadcasts.bot: the shop's VN bot and its Global bot
+
+
 class ShopStore:
+    default_language = "vi"  # a Global bot opens in English
+
     def __init__(self, path):
         self.db = sqlite3.connect(path, timeout=2)
         self.db.row_factory = sqlite3.Row
@@ -110,12 +118,35 @@ class ShopStore:
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE products ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             if "kind" not in columns:
-                # 'slot': nothing in the inventory, the buyer leaves an email and the shop hands it over by hand
+                # 'slot': nothing in the inventory, the buyer leaves an email and the shop hands it over by hand;
+                # 'manual': nothing in the inventory either, the buyer just waits for the shop to hand an account over
                 self.db.execute("ALTER TABLE products ADD COLUMN kind TEXT NOT NULL DEFAULT 'account'")
+            if "created" not in {column["name"] for column in self.db.execute("PRAGMA table_info(inventory)")}:
+                self.db.execute("ALTER TABLE inventory ADD COLUMN created INTEGER")  # when the account was added; NULL before
             customer_columns = {column["name"] for column in self.db.execute("PRAGMA table_info(bot_customers)")}
-            for column, definition in (("ctv", "INTEGER NOT NULL DEFAULT 0"), ("referrer", "INTEGER"), ("referred", "INTEGER")):
+            # seen: when the customer last wrote to the bot; promo: whether the shop's promotions lower its prices;
+            # api_key: the key the customer buys with through the shop's partner API
+            for column, definition in (("ctv", "INTEGER NOT NULL DEFAULT 0"), ("referrer", "INTEGER"), ("referred", "INTEGER"),
+                                       ("seen", "INTEGER"), ("promo", "INTEGER NOT NULL DEFAULT 1"), ("api_key", "TEXT")):
                 if column not in customer_columns:
                     self.db.execute(f"ALTER TABLE bot_customers ADD COLUMN {column} {definition}")
+            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS bot_customers_api_key ON bot_customers (api_key) WHERE api_key IS NOT NULL")
+            if "bots" not in customer_columns:
+                # bots: which of the shop's bots the customer chats with, VN_BOT | GLOBAL_BOT. Before it was kept, a
+                # customer with USDT activity used the Global bot, and one with VND activity or none the VN bot.
+                self.db.execute("ALTER TABLE bot_customers ADD COLUMN bots INTEGER NOT NULL DEFAULT 1")
+                if "currency" in {row[1] for row in self.db.execute("PRAGMA table_info(wallet_ledger)")}:
+                    self.db.execute("""
+                        UPDATE bot_customers SET bots=
+                            (CASE WHEN EXISTS(SELECT 1 FROM wallet_ledger WHERE buyer=user_id AND currency='usdt') THEN 2 ELSE 0 END)
+                            | (CASE WHEN EXISTS(SELECT 1 FROM wallet_ledger WHERE buyer=user_id AND currency='usdt')
+                                    AND NOT EXISTS(SELECT 1 FROM wallet_ledger WHERE buyer=user_id AND currency='vnd') THEN 0 ELSE 1 END)
+                    """)
+            broadcast_columns = {column["name"] for column in self.db.execute("PRAGMA table_info(broadcasts)")}
+            if "bot" not in broadcast_columns:
+                self.db.execute("ALTER TABLE broadcasts ADD COLUMN bot INTEGER NOT NULL DEFAULT 1")  # VN_BOT or GLOBAL_BOT
+            if "text_en" not in broadcast_columns:
+                self.db.execute("ALTER TABLE broadcasts ADD COLUMN text_en TEXT")  # sent to customers who chose English
             if "outcome" not in {column["name"] for column in self.db.execute("PRAGMA table_info(warranty_requests)")}:
                 self.db.execute("ALTER TABLE warranty_requests ADD COLUMN outcome TEXT")
 
@@ -130,7 +161,7 @@ class ShopStore:
 
     def language(self, user_id):
         row = self.db.execute("SELECT language FROM bot_preferences WHERE user_id=?", (user_id,)).fetchone()
-        return row["language"] if row else "vi"
+        return row["language"] if row else self.default_language
 
     def set_language(self, user_id, language):
         with self.transaction():
@@ -139,17 +170,20 @@ class ShopStore:
                 ON CONFLICT(user_id) DO UPDATE SET language=excluded.language
             """, (user_id, language))
 
-    def remember_customer(self, user):
+    def remember_customer(self, user, bot=VN_BOT):
         if not user.get("first_name"):
             return
         name = " ".join(filter(None, (user["first_name"], user.get("last_name"))))[:160]
         username = user.get("username", "")[:64]
         with self.db:
+            # the last-chat time is rewritten at most every five minutes, not on every message
             self.db.execute("""
-                INSERT INTO bot_customers (user_id, display_name, username) VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, username=excluded.username
+                INSERT INTO bot_customers (user_id, display_name, username, seen, bots) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, username=excluded.username,
+                    seen=excluded.seen, bots=bots | excluded.bots
                 WHERE display_name<>excluded.display_name OR username<>excluded.username
-            """, (user["id"], name, username))
+                    OR seen IS NULL OR seen<excluded.seen-300 OR bots & excluded.bots = 0
+            """, (user["id"], name, username, int(time()), bot))
 
     def category_id(self, category):
         if not category:
@@ -167,7 +201,7 @@ class ShopStore:
 
     def set_kind(self, sku, kind):
         with self.db:
-            self.db.execute("UPDATE products SET kind=? WHERE sku=?", ("slot" if kind == "slot" else "account", sku))
+            self.db.execute("UPDATE products SET kind=? WHERE sku=?", (kind if kind in HANDMADE else "account", sku))
 
     def settings(self):
         """Shop-wide sales settings the web admin edits and the bot reads as it goes."""
@@ -181,6 +215,45 @@ class ShopStore:
     def set_ctv(self, user_id, ctv):
         with self.db:
             return self.db.execute("UPDATE bot_customers SET ctv=? WHERE user_id=?", (int(ctv), user_id)).rowcount == 1
+
+    def username(self, user_ids):
+        """The username of one of these customers (the lowest ID that has one), or ""."""
+        row = self.db.execute(f"""
+            SELECT username FROM bot_customers WHERE user_id IN ({','.join('?' * len(user_ids))}) AND username<>''
+            ORDER BY user_id LIMIT 1
+        """, tuple(user_ids)).fetchone() if user_ids else None
+        return row[0] if row else ""
+
+    def user_ids(self, usernames):
+        """The Telegram IDs of customers by username (lower case, without @): those who have written to the bot. A
+        username someone gave up and another took is kept by both rows, so only the one seen last counts."""
+        if not usernames:
+            return frozenset()
+        return frozenset(row[0] for row in self.db.execute(f"""
+            SELECT user_id FROM (SELECT user_id, row_number() OVER (PARTITION BY lower(username)
+                                 ORDER BY coalesce(seen, 0) DESC, user_id DESC) AS rank
+                                 FROM bot_customers WHERE lower(username) IN ({','.join('?' * len(usernames))}))
+            WHERE rank=1
+        """, tuple(usernames)))
+
+    def set_promo(self, user_id, promo):
+        with self.db:
+            return self.db.execute("UPDATE bot_customers SET promo=? WHERE user_id=?", (int(promo), user_id)).rowcount == 1
+
+    def api_key(self, user_id, prefix, renew=False):
+        """The customer's partner API key, made on first use or anew (renew); None for an unknown customer."""
+        with self.db:
+            row = self.db.execute("SELECT api_key FROM bot_customers WHERE user_id=?", (user_id,)).fetchone()
+            if row is None:
+                return None
+            if row[0] and not renew:
+                return row[0]
+            key = f"{prefix}.{token_urlsafe(24)}"
+            self.db.execute("UPDATE bot_customers SET api_key=? WHERE user_id=?", (key, user_id))
+            return key
+
+    def customer_by_key(self, key):
+        return self.db.execute("SELECT * FROM bot_customers WHERE api_key=?", (key,)).fetchone() if key else None
 
     def newly_stocked(self, product_ids):
         """Products in stock now that were not at the last call; the first call only remembers them."""
@@ -218,8 +291,8 @@ class ShopStore:
             if not self.db.execute("SELECT 1 FROM products WHERE sku=?", (sku,)).fetchone():
                 return None, 0
             added = self.db.executemany("""
-                INSERT INTO inventory (sku, content) VALUES (?, ?) ON CONFLICT(sku, content) DO NOTHING
-            """, [(sku, item) for item in items]).rowcount
+                INSERT INTO inventory (sku, content, created) VALUES (?, ?, ?) ON CONFLICT(sku, content) DO NOTHING
+            """, [(sku, item, int(time())) for item in items]).rowcount
             return self.product(sku), added
 
     def products(self, sku=None, *, include_hidden=False, category_id=None, offset=0, limit=9, in_stock=False):
@@ -233,7 +306,7 @@ class ShopStore:
             FROM products AS p LEFT JOIN categories AS c ON c.id=p.category_id WHERE (? OR p.active=1) AND (? IS NULL OR p.sku=?)
               AND (? IS NULL OR p.category_id=?)
             )
-            SELECT * FROM listing WHERE NOT ? OR stock>0 OR kind='slot'
+            SELECT * FROM listing WHERE NOT ? OR stock>0 OR kind IN ('slot','manual')
             ORDER BY name COLLATE NOCASE, sku LIMIT ? OFFSET ?
         """, (int(time()), include_hidden, sku, sku, category_id, category_id, in_stock, limit, offset)).fetchall()
 
@@ -351,15 +424,16 @@ class ShopStore:
             else:
                 self.db.execute("DELETE FROM bot_blocked WHERE user_id=?", (user_id,))
 
-    def create_broadcast(self, text, photo=None, pin=False):
+    def create_broadcast(self, text, photo=None, pin=False, bot=VN_BOT, text_en=None):
+        """A message the given bot sends to every customer who chats with it; text_en to those who chose English."""
         with self.db:
-            return self.db.execute("INSERT INTO broadcasts(text, photo, pin, created) VALUES (?, ?, ?, ?)",
-                                   (text, photo, int(pin), int(time()))).lastrowid
+            return self.db.execute("INSERT INTO broadcasts(text, photo, pin, created, bot, text_en) VALUES (?, ?, ?, ?, ?, ?)",
+                                   (text, photo, int(pin), int(time()), bot, text_en)).lastrowid
 
-    def broadcast_work(self):
+    def broadcast_work(self, bot=VN_BOT):
         return self.db.execute("""
-            SELECT * FROM broadcasts WHERE state IN ('sending', 'unpinning') ORDER BY id LIMIT 1
-        """).fetchone()
+            SELECT * FROM broadcasts WHERE state IN ('sending', 'unpinning') AND bot=? ORDER BY id LIMIT 1
+        """, (bot,)).fetchone()
 
     def broadcast_targets(self, job, limit):
         # Recipients are walked in user_id order, so the cursor survives restarts without repeats.
@@ -370,8 +444,8 @@ class ShopStore:
             """, (job["id"], job["cursor"], limit)).fetchall()
         return self.db.execute("""
             SELECT user_id, NULL AS message_id FROM bot_customers
-            WHERE user_id>? AND user_id NOT IN (SELECT user_id FROM bot_blocked) ORDER BY user_id LIMIT ?
-        """, (job["cursor"], limit)).fetchall()
+            WHERE user_id>? AND bots & ? AND user_id NOT IN (SELECT user_id FROM bot_blocked) ORDER BY user_id LIMIT ?
+        """, (job["cursor"], job["bot"], limit)).fetchall()
 
     def record_broadcast(self, job_id, user_id, message_id=None, *, delivered=True, pinned=False):
         with self.db:
@@ -418,6 +492,12 @@ class ShopStore:
         return self.db.execute("SELECT code FROM warranty_requests WHERE order_code=? AND state='open'",
                                (order_code,)).fetchone()
 
+    def warranties(self, buyer):
+        return self.db.execute("""
+            SELECT w.*, o.title FROM warranty_requests AS w LEFT JOIN bank_orders AS o ON o.code=w.order_code
+            WHERE w.buyer=? ORDER BY w.created DESC, w.rowid DESC
+        """, (buyer,)).fetchall()
+
     def resolve_warranty(self, code, reply, outcome="fixed"):
         """Close an open request; the bot then sends the reply. Refunds and replacements go through BankOrders."""
         with self.db:
@@ -426,10 +506,16 @@ class ShopStore:
                 WHERE code=? AND state='open'
             """, (outcome, reply, int(time()), code)).rowcount == 1
 
-    def warranty_notice(self):
+    def warranty_notice(self, currency=None):
+        """The next answered request to tell its buyer; with a currency, only of the orders this bot sold in it."""
+        if currency is None:
+            return self.db.execute("""
+                SELECT * FROM warranty_requests WHERE state='resolved' AND notified=0 ORDER BY resolved LIMIT 1
+            """).fetchone()
         return self.db.execute("""
-            SELECT * FROM warranty_requests WHERE state='resolved' AND notified=0 ORDER BY resolved LIMIT 1
-        """).fetchone()
+            SELECT w.* FROM warranty_requests AS w LEFT JOIN bank_orders AS o ON o.code=w.order_code
+            WHERE w.state='resolved' AND w.notified=0 AND coalesce(o.currency, 'vnd')=? ORDER BY w.resolved LIMIT 1
+        """, (currency,)).fetchone()
 
     def warranty_notified(self, code):
         with self.db:

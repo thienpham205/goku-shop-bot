@@ -1,4 +1,5 @@
 import argparse
+from dataclasses import replace
 import logging
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ from app.bot.handlers import (
     LOG, CatalogSync, ShopBot, Telegram, TelegramError, can_use_button_logos, load_icon_ids,
 )
 from app.bot.navigation import BRANDS
-from app.config import DATA, DOTENV, INSTANCE_DIR, ROOT, Settings, read_config
+from app.config import DATA, DOTENV, INSTANCE_DIR, ROOT, SHARED_DOTENV, Settings, read_config
 from app.services.payments.sepay_orders import BankOrders
 from app.services.shop import ShopStore
 from app.services.supplier import CatalogError, SupplierCatalog, fetch_products
@@ -17,10 +18,10 @@ from app.services.supplier import CatalogError, SupplierCatalog, fetch_products
 
 def config_revision():
     try:
-        stat = DOTENV.stat()
+        stats = [path.stat() for path in (DOTENV, SHARED_DOTENV) if path]
     except OSError:
         return None
-    return stat.st_mtime_ns, stat.st_size
+    return tuple((stat.st_mtime_ns, stat.st_size) for stat in stats)
 
 
 def configuration_reloader(revision, bot_id):
@@ -85,17 +86,24 @@ def main():
             {"command": "orders", "description": "Đơn hàng và mã đã mua"},
             {"command": "vi", "description": "Xem số dư ví"},
             {"command": "nap", "description": "Nạp tiền"},
+            {"command": "warranty", "description": "Bảo hành"},
             {"command": "lang", "description": "Ngôn ngữ / Language"},
         ])
         DATA.mkdir(exist_ok=True)
         path = DATA / (f"shop-test-{identity['id']}.sqlite3" if settings.test else f"shop-{identity['id']}.sqlite3")
+        if os.environ.get("GOKU_SHOP_DB"):
+            path = Path(os.environ["GOKU_SHOP_DB"])  # a Global bot sells from its Vietnam bot's shop
+            if not path.is_file():  # a new empty file would split the shop in two
+                raise ValueError(f"Không tìm thấy dữ liệu cửa hàng {path}.")
         # A bot that sells through the market reads the admin's source catalog beside the market database.
         catalog = SupplierCatalog(Path(settings.market_db).with_name("source.sqlite3") if settings.market_db and settings.market_account
                                   else DATA / "canboso.sqlite3")
         store = ShopStore(path)
+        if settings.region == "global":
+            store.default_language = "en"
         try:
             LOG.info("@%s đã chạy. Ctrl+C để dừng.", identity["username"])
-            if not settings.admin_ids:
+            if not settings.admin_ids and not settings.admin_usernames:
                 LOG.info("Gửi /id trong chat với bot rồi điền ADMIN_IDS vào .env và khởi động lại.")
             with ThreadPoolExecutor(max_workers=3) as executor:
                 sync = CatalogSync(catalog, executor, settings.supplier_key, settings.sync_seconds)
@@ -109,13 +117,16 @@ def main():
                         return {}, {}
                     return brand, menu
 
+                # Admins named by @username count for the Premium check too, as the bot resolves them later.
+                settings = replace(settings, admin_ids=settings.admin_ids | store.user_ids(settings.admin_usernames))
                 brand_icons, menu_icons = branding(settings, api)
                 def ready():
                     (ROOT / ".polling-ready").touch()
 
                 ShopBot(api, store, settings, identity["username"], sync,
                         brand_icons=brand_icons, menu_icons=menu_icons, executor=executor,
-                        bank_orders=BankOrders(store)).run(configuration_reloader(revision, identity["id"]),
+                        bank_orders=BankOrders(store, *(("usdt", settings.binance.rate if settings.binance else 0)
+                                                         if settings.region == "global" else ()))).run(configuration_reloader(revision, identity["id"]),
                                                           on_ready=ready if INSTANCE_DIR else None, refresh_branding=branding)
         finally:
             store.close()

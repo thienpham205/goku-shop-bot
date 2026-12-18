@@ -100,14 +100,17 @@ class ShopFlowTests(unittest.TestCase):
         self.message(200, text=f"/orders {order}")
         self.assertIn("DEMO&lt;&amp;&gt;", self.telegram.sent("sendMessage")[-1]["text"])
 
-    def test_support_button_opens_configured_telegram_chat(self):
+    def test_support_button_shows_the_configured_admin(self):
         self.bot.home(200)
         buttons = self.telegram.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
         self.assertFalse(any("url" in button for row in buttons for button in row))
         self.bot.settings = replace(self.bot.settings, support_username="HelpExample")
         self.bot.home(200)
         buttons = self.telegram.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
-        self.assertIn("https://t.me/HelpExample", [button.get("url") for row in buttons for button in row])
+        self.assertFalse(any("url" in button for row in buttons for button in row))  # it shows the name, no jump
+        self.assertIn("support", [button.get("callback_data") for row in buttons for button in row])
+        self.bot.callback({"id": "q", "from": {"id": 200}, "message": {"chat": {"id": 200}, "message_id": 1}, "data": "support"})
+        self.assertIn("Hỗ trợ nhanh:\n\n✈️ Telegram: @HelpExample", self.telegram.sent("sendMessage")[-1]["text"])
 
     def test_last_code_reserved_once_and_late_payment_refunded(self):
         self.stock()

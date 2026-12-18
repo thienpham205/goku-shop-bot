@@ -25,7 +25,7 @@ Cần Python 3.10 trở lên. Bot dùng thư viện chuẩn và SQLite.
    ```
 
 4. Mở chat riêng với bot, nhấn **Start**, rồi gửi `/id`. Điền ID trả về vào `ADMIN_IDS` và khởi động lại bot. Nếu cần nhiều quản trị viên, phân cách các ID bằng dấu phẩy. Gửi `/admin` để xem lệnh quản trị.
-5. Muốn tự động đăng thông báo, thêm bot làm quản trị viên kênh với quyền đăng bài rồi điền `ANNOUNCE_CHAT`, ví dụ `@kenh_cua_hang` hoặc ID số `-100…` của kênh riêng. Nếu có tài khoản hỗ trợ riêng, điền `SUPPORT_USERNAME`. Sau khi đổi `.env`, khởi động lại bot.
+5. Muốn tự động đăng thông báo, thêm bot làm quản trị viên kênh với quyền đăng bài rồi điền `ANNOUNCE_CHAT`, ví dụ `@kenh_cua_hang` hoặc ID số `-100…` của kênh riêng. Nút Hỗ trợ dẫn tới @username đầu tiên trong `ADMIN_IDS` (nhận cả ID số và @username). Sau khi đổi `.env`, khởi động lại bot.
 
 ## Tạo sản phẩm và nhập kho
 

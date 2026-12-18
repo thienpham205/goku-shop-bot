@@ -312,8 +312,12 @@ class SupplierCatalog:
 
 
 def accepts_quantity(product):
-    return (product.product_id == GGPAY_PRODUCT_ID and product.group == "account"
-            and "quantityFixed" not in product.purchase_requirements and not purchase_fields(product))
+    """Accounts sell any number at once, unless the source fixes the number or asks for a term; a product the shop
+    hands over by hand sells one by one."""
+    rules = product.purchase_requirements
+    by_hand = product.product_id.startswith(OWN_PREFIX) and product.available is None
+    return (product.group == "account" and not by_hand and not purchase_fields(product)
+            and not any(rules.get(rule) for rule in ("quantityFixed", "allowedMonths", "slotMonths")))
 
 
 def sale_cost(product, *, quantity=None):

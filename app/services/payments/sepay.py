@@ -30,10 +30,9 @@ class Sepay:
     def ready(self):
         return bool(self.token and BANK_ID.fullmatch(self.bank_id))
 
-    def transactions(self, **filters):
-        params = urlencode({"bank_account_id": self.bank_id, "transfer_type": "in",
-                            "transaction_date_sort": "desc", **filters})
-        request = Request(f"https://{HOSTS[self.sandbox]}/v2/transactions?{params}", headers={
+    def get(self, path, params):
+        """The data list of a v2 API answer."""
+        request = Request(f"https://{HOSTS[self.sandbox]}/v2/{path}?{urlencode(params)}", headers={
             "Accept": "application/json", "Authorization": f"Bearer {self.token}",
         })
         try:
@@ -47,12 +46,22 @@ class Sepay:
                     raise SepayError("SePay đang giới hạn yêu cầu. Hãy thử lại sau.") from None
                 raise SepayError(f"SePay trả về HTTP {error.code}.") from None
         except (URLError, OSError, ValueError):
-            raise SepayError("Chưa đọc được giao dịch từ SePay. Hãy thử lại sau.") from None
+            raise SepayError("Chưa đọc được dữ liệu từ SePay. Hãy thử lại sau.") from None
         if not isinstance(result, dict) or result.get("status") != "success" or not isinstance(result.get("data"), list):
-            raise SepayError("SePay trả về dữ liệu giao dịch không hợp lệ.")
-        return [item for item in result["data"] if isinstance(item, dict)
-                and item.get("transfer_type") == "in"
+            raise SepayError("SePay trả về dữ liệu không hợp lệ.")
+        return [item for item in result["data"] if isinstance(item, dict)]
+
+    def transactions(self, **filters):
+        items = self.get("transactions", {"bank_account_id": self.bank_id, "transfer_type": "in",
+                                          "transaction_date_sort": "desc", **filters})
+        return [item for item in items if item.get("transfer_type") == "in"
                 and str(item.get("bank_account_id")).lower() == self.bank_id.lower()]
+
+    def bank_accounts(self):
+        """The bank accounts the token reads, to pick the receiving one: SePay shows their UUID only through the API."""
+        return [{"id": item["id"], "bank": str(item.get("bank_short_name") or ""), "number": str(item.get("account_number") or ""),
+                 "holder": str(item.get("account_holder_name") or ""), "connected": item.get("active") == 1}
+                for item in self.get("bank-accounts", {"per_page": 100}) if BANK_ID.fullmatch(str(item.get("id", "")))]
 
     def incoming(self):
         rows = []

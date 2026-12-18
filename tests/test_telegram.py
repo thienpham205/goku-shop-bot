@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from app.bot.handlers import Telegram, TelegramError
+from app.bot.handlers import ANIMATED_EMOJI, Telegram, TelegramError, animated, button
 
 
 class FakeConnection:
@@ -57,6 +57,22 @@ class TelegramConnectionTests(unittest.TestCase):
             self.assertEqual(rejected.exception.code, 400)
         self.assertEqual(FakeConnection.script, [])
         self.assertEqual(len(FakeConnection.made), 3)
+
+    def test_emoji_become_animated_in_texts_and_button_icons(self):
+        fire, keycap = ANIMATED_EMOJI["🔥"], ANIMATED_EMOJI["1️⃣"]
+        tag = lambda key, shown: f'<tg-emoji emoji-id="{ANIMATED_EMOJI[key]}">{shown}</tg-emoji>'
+        plain = animated({"text": "⚠️ a < b & 1️⃣"})
+        self.assertEqual((plain["text"], plain["parse_mode"]), (f"{tag('⚠', '⚠️')} a &lt; b &amp; {tag('1️⃣', '1️⃣')}", "HTML"))
+        kept = f'<code>🔥</code><pre>🔥</pre>{tag("🔥", "🔥")}👍🏽'  # code, emoji already animated, a skin tone
+        self.assertEqual(animated({"text": kept, "parse_mode": "HTML"})["text"], kept)
+        self.assertEqual(animated({"caption": "<b>🔥</b>", "parse_mode": "HTML"})["caption"], f"<b>{tag('🔥', '🔥')}</b>")
+        self.assertNotIn("parse_mode", animated({"text": "không có gì"}))
+        rows = [[button("🔥 Mua", "a"), button("🔥 Canva", "b", icon="7"), button("Mua 🔥", "c"), button("🔥", "d"), button("1", "e")]]
+        result = animated({"text": "x", "reply_markup": {"inline_keyboard": rows}})["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual([(entry["text"], entry.get("icon_custom_emoji_id")) for entry in result],
+                         [("Mua", fire), ("🔥 Canva", "7"), ("Mua 🔥", None), ("🔥", None), ("1", None)])
+        self.assertEqual(rows[0][0]["text"], "🔥 Mua")  # the caller's rows are not changed
+        self.assertTrue(keycap.isdigit())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,121 @@
+"""A shop's Global bot: same products, stock and orders as its Vietnam bot, but USDT prices and wallets."""
+
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+
+from app.bot.handlers import ShopBot
+from app.config import Settings
+from app.services.payments.binance import BinanceTopups
+from app.services.payments.sepay_orders import BankOrders
+from app.services.shop import ShopStore
+from app.services.supplier import OWN_PREFIX, Fulfillment, source_ref
+from tests.test_shop_tools import ReplyingTelegram
+from tests.test_wallet import InlineExecutor
+
+RATE = 25_000
+
+
+class GlobalBotTests(TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "shop.sqlite3"
+        sync = SimpleNamespace(catalog=SimpleNamespace(load=lambda: (1, [])))
+        binance = BinanceTopups("fake-key", "fake-secret", "12345678", True, RATE)
+        self.bots = {}
+        for region in ("vn", "global"):
+            store = ShopStore(path)  # each bot opens the shared shop database itself
+            self.addCleanup(store.close)
+            if region == "global":
+                store.default_language = "en"
+            orders = BankOrders(store, *(("usdt", RATE) if region == "global" else ()))
+            settings = Settings("test", frozenset({100}), "Shop", None, "", True, supplier_key="mock", binance=binance, region=region)
+            self.bots[region] = ShopBot(ReplyingTelegram(), store, settings, "ExampleBot", sync,
+                                        executor=InlineExecutor(), bank_orders=orders)
+        self.vn, self.world = self.bots["vn"], self.bots["global"]
+        self.vn.store.upsert_product("nf", "Netflix 1 tháng", 50_000)
+        self.vn.store.add_stock("nf", ["acc1|pw1", "acc2|pw2"])
+
+    def product(self, bot):
+        return next(item for item, _ in bot.source_stock()[1] if item.product_id == OWN_PREFIX + "nf")
+
+    def fund(self, buyer, usdt_units):
+        orders = self.world.bank_orders
+        row = orders.create_crypto_topup(buyer, usdt_units, "binance_pay", "12345678", RATE)
+        orders.record_topup(row["code"], (f"tx-{row['code']}", 0, row["created"]), channel="binance_pay")
+
+    def click(self, bot, value, buyer=300):
+        bot.callback({"id": "click", "from": {"id": buyer}, "data": value,
+                      "message": {"chat": {"id": buyer, "type": "private"}, "message_id": 12}})
+
+    def test_prices_convert_at_the_rate_unless_the_shop_sets_a_usdt_price(self):
+        orders = self.world.bank_orders
+        self.assertEqual(self.vn.bank_orders.price(self.product(self.vn)), 50_000)
+        self.assertEqual(orders.price(self.product(self.world)), 200)  # 50.000 đ at 25.000 đ/USDT = 2.00 USDT
+        self.vn.store.upsert_product("nf", "Netflix 1 tháng", 52_000)
+        self.assertEqual(orders.price(self.product(self.world)), 208)  # rounded up: never under the VND price
+        orders.save_offer(OWN_PREFIX + "nf", 52_000, None, usdt_price=150)
+        self.assertEqual(orders.price(self.product(self.world)), 150)
+        self.assertEqual(self.vn.bank_orders.price(self.product(self.vn)), 52_000)  # the Vietnam bot ignores it
+        orders.rate = 0
+        self.assertIsNone(BankOrders(self.world.store, "usdt", 0).price(self.product(self.world)))
+
+    def test_each_bot_shows_only_its_own_top_ups_and_language(self):
+        self.vn.wallet(300)
+        self.world.wallet(300)
+        vn_menu = str(self.vn.api.sent("sendMessage")[-1]["reply_markup"])
+        world_menu = str(self.world.api.sent("sendMessage")[-1]["reply_markup"])
+        self.assertIn("'topup'", vn_menu)
+        self.assertNotIn("bt:", vn_menu)
+        self.assertIn("bt:binance_pay", world_menu)
+        self.assertIn("bt:binance_bep20", world_menu)
+        self.assertNotIn("'topup'", world_menu)
+        self.assertEqual((self.vn.store.language(300), self.world.store.language(300)), ("vi", "en"))
+        self.assertIn("0.00 USDT", self.world.api.sent("sendMessage")[-1]["text"])
+
+    def test_a_global_order_is_paid_in_usdt_and_handled_only_by_the_global_bot(self):
+        self.fund(300, 5_000_000)
+        orders = self.world.bank_orders
+        self.assertEqual((orders.balance(300), self.vn.bank_orders.balance(300)), (500, 0))  # separate wallets
+        reference = source_ref(OWN_PREFIX + "nf")
+        self.world.source_detail(300, reference)
+        buttons = str(self.world.api.sent("sendMessage")[-1]["reply_markup"])
+        self.assertIn(f"pn:{reference}:1", buttons)
+        self.click(self.world, f"pn:{reference}:1")
+        buttons = self.world.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual([row[0]["callback_data"][:3] for row in buttons], ["pw:", "sq:"])  # no bank transfer on the Global bot
+        self.click(self.world, buttons[0][0]["callback_data"])
+        order = self.world.store.db.execute("SELECT * FROM bank_orders").fetchone()
+        self.assertEqual((order["currency"], order["charged"], order["amount"], order["state"]), ("usdt", 200, 50_000, "paid"))
+        self.assertEqual(orders.balance(300), 300)
+
+        self.vn.process_bank_work()  # the Vietnam bot leaves it alone
+        self.assertEqual(orders.get(order["code"], 300)["state"], "paid")
+        self.world.process_bank_work()
+        self.assertEqual(orders.get(order["code"], 300)["delivery"], "acc1|pw1")
+        self.world.process_bank_work()
+        self.vn.process_bank_work()
+        self.assertFalse(any(params.get("chat_id") == 300 and "acc1" in params.get("text", "")
+                             for params in self.vn.api.sent("sendMessage")))
+        self.assertTrue(any("acc1|pw1" in params.get("text", "") for params in self.world.api.sent("sendMessage")))
+
+    def test_a_refund_goes_back_in_the_currency_paid(self):
+        self.fund(300, 5_000_000)
+        orders = self.world.bank_orders
+        status, order = orders.create_wallet_order(300, self.product(self.world), 200, None)
+        self.assertEqual(status, "created")
+        orders.finish(orders.next_job(), Fulfillment("rejected"))
+        self.assertEqual(orders.get(order["code"], 300)["state"], "refunded")
+        self.assertEqual((orders.balance(300), self.vn.bank_orders.balance(300)), (500, 0))
+        self.assertIsNone(self.vn.bank_orders.notice())
+        self.assertEqual(orders.notice()["code"], order["code"])
+
+    def test_vietnam_bot_keeps_its_bank_payments(self):
+        reference = source_ref(OWN_PREFIX + "nf")
+        self.vn.source_detail(300, reference)
+        self.vn.settings = replace(self.vn.settings, bank_webhook=True, qr_account="0000000000", qr_bank="VietinBank")
+        self.click(self.vn, f"pn:{reference}:1")
+        self.assertIn("'pb:", str(self.vn.api.sent("sendMessage")[-1]["reply_markup"]))
