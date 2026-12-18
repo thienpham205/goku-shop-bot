@@ -1,14 +1,20 @@
+import json
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from app.bot.handlers import TelegramError
+from app.config import Settings
+from app.main import catalog_path
 from app.services.market import Market
 from app.services.shop import ShopStore
-from app.services.supplier import MARKET_PREFIX, OWN_PREFIX, Fulfillment, SupplierCatalog, SupplierProduct, source_ref
+from app.services.supplier import (
+    MARKET_PREFIX, OWN_PREFIX, CatalogError, Fulfillment, SupplierCatalog, SupplierProduct, fetch_balance, source_ref,
+)
 from tests import test_wallet
 
 
@@ -150,6 +156,10 @@ class ShopToolsTests(TestCase):
         self.click(f"wp:{reference}:40000:12", message_id=13)
         self.assertIn("tạm dừng nhận thanh toán", self.api.sent("sendMessage")[-1]["text"])  # the market wallet is empty
         self.assertEqual(self.orders.balance(200), 100_000)
+        # Opting into private Canboso must not bypass the market for another seller's stock.
+        self.bot.settings = replace(self.bot.settings, canboso_direct=True)
+        self.click(f"wp:{reference}:40000:12", message_id=13)
+        self.assertFalse(self.orders.history(200))
         market.adjust("me", 50_000, "Nạp tiền mặt")
         self.click(f"wp:{reference}:40000:12", message_id=13)
         order = self.orders.history(200)[0]
@@ -245,6 +255,136 @@ class ShopToolsTests(TestCase):
             market.sync_source()
         self.assertIn("Giá chợ: 40.000 → 55.000", market.changes("me")[0]["note"])
         self.assertEqual(listed(), {})  # 50.000 is now under the source price
+
+    def direct_shop(self):
+        market = Market(Path(self.directory.name) / "market.sqlite3")
+        self.addCleanup(market.close)
+        market.configure_source("admin-key", "admin")
+        with patch("app.services.market.fetch_products", return_value=[self.product]):
+            market.sync_source()
+        listing = market.listings()[0]
+        market.resell(listing["id"], "me", "ExampleBot")
+        product_id = MARKET_PREFIX + str(listing["id"])
+        self.orders.save_offer(product_id, 40_000, None, sale_price=50_000)
+        self.bot.market = market
+        self.bot.settings = replace(self.bot.settings, market_account="me", canboso_direct=True,
+                                    test=False, supplier_key="private-key")
+        self.bot.sync.checkout_snapshot = self.bot.sync.catalog.load
+        return source_ref(product_id)
+
+    def test_private_source_requires_key_and_isolated_catalog(self):
+        values = {"BOT_TOKEN": "1:test"}
+        with patch("app.config.read_config", return_value=values):
+            self.assertFalse(Settings.load().canboso_direct)
+            values["CANBOSO_DIRECT"] = "1"
+            with self.assertRaises(ValueError):
+                Settings.load()
+            values["CANBOSO_API_KEY"] = "private-key"
+            self.assertTrue(Settings.load().canboso_direct)
+        shared = catalog_path("private-key", False, "market.sqlite3", "me")
+        private = catalog_path("private-key", True, "market.sqlite3", "me")
+        self.assertNotEqual(shared, private)
+        self.assertNotEqual(private, catalog_path("other", True))
+        self.assertNotIn("private-key", str(private))
+
+    @patch("app.bot.handlers.fetch_balance", return_value=40_000)
+    def test_direct_wallet_uses_only_private_key_and_delivers_once(self, balance):
+        ref = self.direct_shop()
+        self.fund(100_000)
+        market = self.bot.market
+        market.configure_source("", "admin")
+        self.assertEqual(self.bot.catalog_source(), ("private-key", 900))
+        self.click(f"wc:{ref}:50000:12", message_id=13)
+        self.click(f"wp:{ref}:50000:12", message_id=13)
+        self.click(f"wp:{ref}:50000:12", message_id=13)
+        balance.assert_called_once_with("private-key")
+        order, = self.orders.history(200)
+        self.assertEqual(self.orders.balance(200), 50_000)
+        self.assertNotIn("private-key", self.orders.get(order["code"], 200)["purchase_data"])
+        with patch("app.services.supplier.fetch_products", return_value=[self.product]), \
+                patch("app.services.supplier.build_opener") as opener:
+            send = opener.return_value.open
+            send.return_value.__enter__.return_value.read.return_value = json.dumps({
+                "success": True, "order": {"status": "completed", "orderCode": "SRC1"},
+                "delivery": {"accounts": [{"user": "example"}]}})
+            self.bot.process_bank_work()
+            self.bot.process_bank_work()
+            send.assert_called_once()
+            self.assertEqual(json.loads(send.call_args.args[0].data),
+                             {"key": "private-key", "product_id": "gpt1", "quantity": 1})
+        self.assertEqual(self.orders.get(order["code"], 200)["state"], "fulfilled")
+        self.assertFalse(market.trades("me"))
+        self.assertEqual((market.balance("me"), market.balance("admin")), (0, 0))
+
+    @patch("app.bot.handlers.fetch_balance", return_value=40_000)
+    def test_direct_qr_reserves_only_its_wallet_and_keeps_route_after_restart(self, balance):
+        ref = self.direct_shop()
+        product = self.bot.source_stock()[1][0][0]
+        self.assertIsNotNone(self.orders.create(201, product, supplier_balance=40_000))  # existing market QR
+        with patch.object(self.bot, "send_bank_qr") as qr:
+            self.click(f"qp:{ref}:50000:12", message_id=13)
+            self.click(f"qp:{ref}:50000:12", message_id=13)
+            self.assertEqual(qr.call_count, 2)
+            self.click(f"qp:{ref}:50000:14", buyer=202, message_id=15)
+            self.assertFalse(self.orders.history(202))
+            self.assertEqual(qr.call_count, 2)
+        order, = self.orders.history(200)
+        self.orders.record_transfer(order["code"], ("tx1", 50_000, order["created"]))
+        self.bot.settings = replace(self.bot.settings, canboso_direct=False)
+        with patch("app.bot.handlers.fulfill_order", return_value=Fulfillment("fulfilled", "example")) as buy:
+            self.bot.process_bank_work()
+            self.bot.process_bank_work()
+            self.assertEqual(buy.call_args.args[0], "private-key")
+        self.assertEqual(self.orders.get(order["code"], 200)["state"], "fulfilled")
+        self.assertFalse(self.bot.market.trades("me"))
+
+    def test_direct_checkout_fails_closed_when_balance_unknown_or_key_changes(self):
+        ref = self.direct_shop()
+        self.fund(50_000)
+        with patch("app.bot.handlers.fetch_balance", side_effect=CatalogError("offline")) as balance:
+            for method in ("wp", "qp"):
+                self.click(f"{method}:{ref}:50000:12", message_id=13)
+                self.assertIn("Chưa kiểm tra được số dư", self.api.sent("sendMessage")[-1]["text"])
+            balance.assert_called_once()
+        self.assertFalse(self.orders.history(200))
+        self.assertEqual(self.orders.balance(200), 50_000)
+        self.bot.balance_retry_after = 0
+        with patch("app.bot.handlers.fetch_balance", return_value=40_000):
+            self.click(f"wp:{ref}:50000:12", message_id=13)
+        self.bot.settings = replace(self.bot.settings, supplier_key="changed")
+        with patch("app.bot.handlers.fulfill_order") as buy:
+            self.bot.process_bank_work()
+            buy.assert_not_called()
+        self.assertEqual(self.orders.history(200)[0]["state"], "review")
+        self.assertFalse(self.bot.market.trades("me"))
+
+    @patch("app.services.supplier.build_opener")
+    def test_balance_retry_only_on_transient_error(self, opener):
+        request = opener.return_value.open
+        response = request.return_value
+        response.__enter__.return_value.read.return_value = b'{"success":true,"currency":"VND","balance":618600}'
+        request.side_effect = [TimeoutError(), response]
+        self.assertEqual(fetch_balance("test"), 618600)
+        self.assertEqual(request.call_count, 2)
+        request.reset_mock()
+        request.side_effect = HTTPError("url", 429, "limit", {"Retry-After": "90"}, None)
+        with self.assertRaises(CatalogError) as caught:
+            fetch_balance("test")
+        self.assertEqual(caught.exception.retry_after, 90)
+        self.assertEqual(request.call_count, 1)
+
+    def test_legacy_paid_order_keeps_market_route_after_enabling_direct(self):
+        self.direct_shop()
+        market = self.bot.market
+        market.adjust("me", 40_000, "seed")
+        product = self.bot.source_stock()[1][0][0]
+        order = self.orders.create(200, product, supplier_balance=40_000)
+        self.orders.record_transfer(order["code"], ("tx-old", 50_000, order["created"]))
+        with patch("app.bot.handlers.fulfill_order", return_value=Fulfillment("fulfilled", "example")) as buy:
+            self.bot.process_bank_work()
+            self.bot.process_bank_work()
+            self.assertEqual(buy.call_args.args[0], "admin-key")
+        self.assertEqual((market.balance("me"), market.balance("admin")), (0, 40_000))
 
     def test_market_keeps_part_of_a_sale_for_the_warranty_period(self):
         root = Path(self.directory.name)

@@ -212,7 +212,7 @@ def fetch_products(key):
     return parse_products(data)
 
 
-def fetch_balance(key):
+def fetch_balance(key, *, retry_once=True):
     url = PRODUCTS_URL.removesuffix("/products") + "/balance?" + urlencode({"key": key})
     request = Request(url, headers={"Accept": "application/json"})
     try:
@@ -221,9 +221,14 @@ def fetch_balance(key):
     except HTTPError as error:
         with error:
             retry = error.headers.get("Retry-After", "")
-            raise CatalogError("Không đọc được số dư nhập hàng.",
-                               retry_after=int(retry) if re.fullmatch(r"[0-9]{1,8}", retry) else 0) from None
-    except (URLError, OSError, ValueError):
+            code = error.code
+        if retry_once and not retry and code in (502, 503, 504):
+            return fetch_balance(key, retry_once=False)
+        raise CatalogError(f"Balance HTTP {code}", credentials_invalid=code in (401, 403),
+                           retry_after=int(retry) if re.fullmatch(r"[0-9]{1,8}", retry) else 0) from None
+    except (URLError, OSError, ValueError) as error:
+        if retry_once and isinstance(error, OSError):
+            return fetch_balance(key, retry_once=False)
         raise CatalogError("Không đọc được số dư nhập hàng.") from None
     if isinstance(data, dict) and data.get("success") is True and data.get("currency") == "VND":
         balance = count_value(data.get("balance"))

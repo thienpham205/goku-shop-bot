@@ -549,7 +549,7 @@ class ShopBot:
 
     def source_stock(self, snapshot=None):
         fetched, catalog = self.sync.catalog.load() if snapshot is None else snapshot
-        # With a market, the catalog is the admin's source: it reaches the bot only as market goods the shop took.
+        # With a market, only show source products explicitly selected by this shop.
         products = [] if self.market else catalog
         offers = self.bank_orders.offers() if self.bank_orders else {}
         if self.bank_orders:
@@ -564,7 +564,8 @@ class ShopBot:
             if self.market:
                 # Other sellers' stock taken from the market: the price is what the market charges this shop.
                 # A shop price under the seller's minimum keeps the product out of the bot.
-                market = [(product, listing) for product, listing in self.market.products(self.settings.market_account, catalog)
+                listings = self.market.products(self.settings.market_account, catalog, direct=self.settings.canboso_direct)
+                market = [(product, listing) for product, listing in listings
                           if (offer := offers.get(product.product_id)) and (offer["sale_price"] or 0) >= listing["min_price"]]
                 products = products + [product for product, _ in market]
                 self.own_brands |= {product.product_id: BRAND_KEYS[listing["category"]]
@@ -763,6 +764,8 @@ class ShopBot:
         # The final checkout still checks fresh balances and pending reservations.
         if not product.product_id.startswith(MARKET_PREFIX):
             return False
+        if self.settings.canboso_direct and self.market and self.market.source_listing(product.product_id):
+            return False
         cost = source_cost(product, quantity)
         balance = self.market.balance(self.settings.market_account) if self.market else 0
         if cost is None or balance >= cost:
@@ -952,30 +955,37 @@ class ShopBot:
             return
         try:
             balance = None
+            direct = None
+            needs_source = not product.product_id.startswith(OWN_PREFIX)
             if product.product_id.startswith(MARKET_PREFIX):
-                # shortcut: in-flight supplier orders also count against the market wallet; split the reserve by source
-                # if that ever blocks a sale the wallet could pay for.
-                balance = self.market.balance(settings.market_account) if self.market else 0
-                if self.market and self.market.source_listing(product.product_id) and not settings.test:
-                    # the admin's source balance pays the source; it must cover this order too
-                    if monotonic() < self.balance_retry_after:
-                        raise SupplierFundsUnavailable
-                    balance = min(balance, fetch_balance(self.catalog_source()[0]))
-            elif not settings.test and not product.product_id.startswith(OWN_PREFIX):
+                listing = self.market.source_listing(product.product_id) if self.market else None
+                needs_source = listing is not None
+                if needs_source and settings.canboso_direct:
+                    # Pin the source SKU and key fingerprint across restarts, never the secret.
+                    direct = {"sku": listing["sku"], "key_id": source_ref(key)}
+                else:
+                    balance = self.market.balance(settings.market_account) if self.market else 0
+            if needs_source and not settings.test:
                 if monotonic() < self.balance_retry_after:
-                    raise SupplierFundsUnavailable
-                balance = fetch_balance(settings.supplier_key)
+                    self.send(chat, t("balance_unavailable"))
+                    return
+                source_balance = fetch_balance(key)
+                balance = source_balance if balance is None else min(balance, source_balance)
             if method == "wallet":
                 status, order = self.bank_orders.create_wallet_order(chat, product, price, checkout_message, inputs=inputs,
-                                                                    quantity=quantity, supplier_balance=balance)
+                                                                    quantity=quantity, supplier_balance=balance, direct=direct)
             else:
                 order = self.bank_orders.create(chat, product, expected_price=price, checkout_message=checkout_message,
-                                                inputs=inputs, quantity=quantity, supplier_balance=balance)
+                                                inputs=inputs, quantity=quantity, supplier_balance=balance, direct=direct)
         except CatalogError as error:
             self.balance_retry_after = monotonic() + max(10, error.retry_after)
-            self.send(chat, t("supplier_funds_unavailable"))
+            LOG.warning("Canboso balance unavailable, invalid credentials=%s, retry in %ss",
+                        error.credentials_invalid, max(10, error.retry_after))
+            self.send(chat, t("balance_unavailable"))
             return
-        except SupplierFundsUnavailable:
+        except SupplierFundsUnavailable as error:
+            LOG.warning("Checkout blocked for %s, direct=%s, balance/reserved/cost=%s",
+                        product.product_id, bool(direct), error.args)
             self.send(chat, t("supplier_funds_unavailable"))
             return
         if method == "wallet":
@@ -1813,7 +1823,7 @@ class ShopBot:
             elif job["state"] in {"pending", "expired"}:
                 self.bank_orders.record_transfer(job["code"], result)
             else:
-                if self.market and job["product_id"].startswith(MARKET_PREFIX):
+                if self.market and job["product_id"].startswith(MARKET_PREFIX) and not job.get("direct"):
                     self.market.settle_source(self.settings.market_account, job, result)
                 self.bank_orders.finish(job, result)
         # No supplier job is in flight here, so a cancelled order cannot also be bought.
@@ -1865,12 +1875,24 @@ class ShopBot:
                     self.notify_admins(f"📦 Hết hàng: {job['title']}\nNhập thêm tài khoản trong trang quản trị › Sản phẩm.")
                 return True
             elif job.get("product_id", "").startswith(MARKET_PREFIX):
+                params = json.loads(job["purchase_data"])
+                route = params.pop("_direct", None)
+                if route is not None:
+                    key = self.settings.supplier_key
+                    if not key or source_ref(key) != route["key_id"]:
+                        LOG.warning("Canboso key changed, review order %s before delivery", job["code"])
+                        self.bank_orders.finish(job, Fulfillment("review", provider_code=job.get("provider_code")))
+                        return True
+                    job["direct"] = True
+                    source_job = {**job, "product_id": route["sku"], "purchase_data": json.dumps(params)}
+                    self.bank_job = (job, self.executor.submit(fulfill_order, key, source_job, self.settings.test))
+                    return True
                 listing = self.market.source_listing(job["product_id"]) if self.market else None
                 if listing is None:
                     delivery = self.market.deliver(self.settings.market_account, job) if self.market else None
                     self.bank_orders.finish(job, Fulfillment("fulfilled", delivery) if delivery else Fulfillment("rejected"))
                     return True
-                work = self.executor.submit(fulfill_order, self.catalog_source()[0], {**job, "product_id": listing["sku"]},
+                work = self.executor.submit(fulfill_order, self.market.source_settings()["key"], {**job, "product_id": listing["sku"]},
                                             self.settings.test)
             else:
                 work = self.executor.submit(fulfill_order, self.settings.supplier_key, job, self.settings.test)
@@ -1878,9 +1900,8 @@ class ShopBot:
         return bool(self.bank_job)
 
     def catalog_source(self):
-        """(key, seconds) the catalog syncs with: the admin's source key, refreshed here only at checkout, when the
-        bot sells through the market; else the bot's own key and timer."""
-        if self.market:
+        """Shared catalog refreshes at checkout. Private catalogs use the shop's timer."""
+        if self.market and not self.settings.canboso_direct:
             return self.market.source_settings()["key"], 0
         return self.settings.supplier_key, self.settings.sync_seconds
 

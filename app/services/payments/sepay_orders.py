@@ -390,20 +390,23 @@ class BankOrders:
             count = min(count, max(0, offer["stock_limit"] - reserved))
         return count
 
-    def require_supplier_funds(self, balance, cost, now):
+    def require_supplier_funds(self, balance, cost, now, *, market):
         if balance is None:
             return
+        # Only orders paid from the same wallet reserve its funds. A direct
+        # Canboso order retains its market product id for pricing and stock.
         reserved = self.db.execute("""
             SELECT coalesce(sum(cost), 0) FROM bank_orders
-            WHERE state IN ('paid','sending','awaiting_supplier_funds')
+            WHERE (state IN ('paid','sending','awaiting_supplier_funds')
                OR (state='pending' AND created>?)
-               OR (state='review' AND attempts>0 AND transaction_id IS NOT NULL AND provider_code IS NULL)
-        """, (now - QUOTE_SECONDS,)).fetchone()[0]
+               OR (state='review' AND attempts>0 AND transaction_id IS NOT NULL AND provider_code IS NULL))
+              AND (product_id LIKE ? AND json_extract(purchase_data, '$._direct') IS NULL) = ?
+        """, (now - QUOTE_SECONDS, MARKET_PREFIX + "%", market)).fetchone()[0]
         if balance - reserved < cost:
-            raise SupplierFundsUnavailable
+            raise SupplierFundsUnavailable(balance, reserved, cost)
 
     def create(self, buyer, product, *, expected_price=None, checkout_message=None, inputs=None, quantity=None,
-               supplier_balance=None):
+               supplier_balance=None, direct=None):
         now = int(time())
         cost = source_cost(product, quantity=quantity)
         params = purchase_parameters(product, inputs or {}, quantity=quantity)
@@ -416,6 +419,8 @@ class BankOrders:
             amount = shop_price(product, offer, quantity, self.is_ctv(buyer))
             if params is None or amount is None or (expected_price is not None and amount != expected_price):
                 return None
+            if direct:
+                params["_direct"] = direct
             details = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             existing = self.db.execute("""
                 SELECT * FROM bank_orders WHERE buyer=? AND product_id=? AND state='pending' AND created>?
@@ -433,7 +438,8 @@ class BankOrders:
             if pending >= 5:
                 return None
             if cost:
-                self.require_supplier_funds(supplier_balance, cost, now)
+                self.require_supplier_funds(supplier_balance, cost, now,
+                                            market=product.product_id.startswith(MARKET_PREFIX) and not direct)
             code = "TMS" + token_hex(6).upper()
             self.db.execute("""
                 INSERT INTO bank_orders (code, buyer, product_id, title, amount, cost, created, quantity, purchase_data)
@@ -573,7 +579,7 @@ class BankOrders:
                             (buyer, checkout_message, reference, code))
 
     def create_wallet_order(self, buyer, product, price, checkout_message, *, inputs=None, quantity=None,
-                            supplier_balance=None):
+                            supplier_balance=None, direct=None):
         now = int(time())
         cost = source_cost(product, quantity=quantity)
         params = purchase_parameters(product, inputs or {}, quantity=quantity)
@@ -590,7 +596,10 @@ class BankOrders:
             if self.balance(buyer) < price:
                 return ("balance", None)
             if cost:
-                self.require_supplier_funds(supplier_balance, cost, now)
+                self.require_supplier_funds(supplier_balance, cost, now,
+                                            market=product.product_id.startswith(MARKET_PREFIX) and not direct)
+            if direct:
+                params["_direct"] = direct
             code = "TMS" + token_hex(6).upper()
             details = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             self.db.execute("""

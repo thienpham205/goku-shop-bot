@@ -48,6 +48,7 @@ class Settings:
     notify_soldout: bool = True
     market_db: str = ""
     market_account: str = ""
+    canboso_direct: bool = False
 
     @classmethod
     def load(cls):
@@ -69,6 +70,10 @@ class Settings:
             raise ValueError("SUPPORT_USERNAME phải là username Telegram.")
         name = values.get("SHOP_NAME", "").strip() or "Tiệm Mã Số"
         test = values.get("TELEGRAM_TEST", "0") == "1"
+        direct = values.get("CANBOSO_DIRECT", "0").strip()
+        key = values.get("CANBOSO_API_KEY", "").strip()
+        if direct not in {"0", "1"} or (direct == "1" and not key):
+            raise ValueError("CANBOSO_DIRECT phải là 0 hoặc 1. Khi bật cần có CANBOSO_API_KEY riêng của shop.")
         seconds = values.get("CANBOSO_SYNC_SECONDS", "900").strip()
         if not re.fullmatch(r"[0-9]{1,9}", seconds):
             raise ValueError("CANBOSO_SYNC_SECONDS phải là số giây nguyên từ 0 trở lên.")
@@ -79,7 +84,7 @@ class Settings:
         if not isinstance(welcome, str) or len(welcome) > 600:
             raise ValueError("BOT_WELCOME phải là văn bản tối đa 600 ký tự.")
         return cls(token, admins, name[:64], chat or None, support, test,
-                   values.get("CANBOSO_API_KEY", "").strip(), int(seconds),
+                   key, int(seconds),
                    Sepay(values.get("SEPAY_API_TOKEN", "").strip(),
                          values.get("SEPAY_BANK_ACCOUNT_ID", "").strip(),
                          values.get("SEPAY_SANDBOX", "0") == "1"),
@@ -88,4 +93,4 @@ class Settings:
                    welcome, values.get("CATALOG_BRAND_LOGOS", "1") == "1",
                    values.get("NOTIFY_ORDERS", "1") == "1", values.get("NOTIFY_WARRANTY", "1") == "1",
                    values.get("NOTIFY_SOLDOUT", "1") == "1", values.get("MARKET_DB", "").strip(),
-                   values.get("MARKET_ACCOUNT", "").strip())
+                   values.get("MARKET_ACCOUNT", "").strip(), direct == "1")

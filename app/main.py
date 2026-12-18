@@ -12,7 +12,16 @@ from app.bot.navigation import BRANDS
 from app.config import DATA, DOTENV, INSTANCE_DIR, ROOT, Settings, read_config
 from app.services.payments.sepay_orders import BankOrders
 from app.services.shop import ShopStore
-from app.services.supplier import CatalogError, SupplierCatalog, fetch_products
+from app.services.supplier import CatalogError, SupplierCatalog, fetch_products, source_ref
+
+
+def catalog_path(key, direct, market_db="", market_account=""):
+    if direct:
+        # Never overwrite the shared market catalog with a shop's private prices.
+        return DATA / f"canboso-{source_ref(key)}.sqlite3"
+    if market_db and market_account:
+        return Path(market_db).with_name("source.sqlite3")
+    return DATA / "canboso.sqlite3"
 
 
 def config_revision():
@@ -39,6 +48,10 @@ def configuration_reloader(revision, bot_id):
             LOG.warning("Cấu hình mới chưa hợp lệ. Bot tiếp tục dùng cấu hình đang chạy.")
             return previous
         revision = current
+        if (settings.canboso_direct != previous.canboso_direct
+                or (settings.canboso_direct and settings.supplier_key != previous.supplier_key)):
+            LOG.warning("Cần khởi động lại bot để đổi nguồn mua hoặc khóa Canboso riêng.")
+            return previous
         try:
             if settings.test != previous.test or settings.token.partition(":")[0] != str(bot_id):
                 LOG.warning("Cấu hình mới đổi bot hoặc môi trường. Cần khởi động lại để đổi cơ sở dữ liệu.")
@@ -62,9 +75,11 @@ def main():
     args = parser.parse_args()
     try:
         if args.sync_products:
-            products = fetch_products(read_config().get("CANBOSO_API_KEY", "").strip())
+            values = read_config()
+            key = values.get("CANBOSO_API_KEY", "").strip()
+            products = fetch_products(key)
             DATA.mkdir(exist_ok=True)
-            catalog = SupplierCatalog(DATA / "canboso.sqlite3")
+            catalog = SupplierCatalog(catalog_path(key, values.get("CANBOSO_DIRECT", "0").strip() == "1"))
             try:
                 catalog.save(products)
             finally:
@@ -89,9 +104,8 @@ def main():
         ])
         DATA.mkdir(exist_ok=True)
         path = DATA / (f"shop-test-{identity['id']}.sqlite3" if settings.test else f"shop-{identity['id']}.sqlite3")
-        # A bot that sells through the market reads the admin's source catalog beside the market database.
-        catalog = SupplierCatalog(Path(settings.market_db).with_name("source.sqlite3") if settings.market_db and settings.market_account
-                                  else DATA / "canboso.sqlite3")
+        catalog = SupplierCatalog(catalog_path(settings.supplier_key, settings.canboso_direct,
+                                               settings.market_db, settings.market_account))
         store = ShopStore(path)
         try:
             LOG.info("@%s đã chạy. Ctrl+C để dừng.", identity["username"])

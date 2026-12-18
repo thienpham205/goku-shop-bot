@@ -482,14 +482,16 @@ class Market:
                 return 0
             return max(0, row["stock"] - BankOrders(store).reserved(OWN_PREFIX + listing["sku"], ("paid", "sending")))
 
-    def products(self, reseller, source=None):
+    def products(self, reseller, source=None, *, direct=False):
         """What the reseller's bot lists: (product priced at the market price, listing).
 
         A source product keeps its kind, purchase fields and live price from the source catalog (source: its products,
         else the saved catalog); its market price and minimum follow that price.
         """
+        if direct and source is None:
+            raise ValueError("Cần danh mục Canboso riêng của shop.")
         found = {product.product_id: product for product in source} if source is not None else self.source_products()
-        if not self.source_settings()["key"]:
+        if not direct and not self.source_settings()["key"]:
             found = {}  # without the admin's key the bot cannot buy at the source
         result = []
         for listing in self.resold(reseller):
