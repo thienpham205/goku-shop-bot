@@ -277,7 +277,8 @@ class Market:
                 for item in json.loads(row["products"]) if row["kind"] in PROVIDERS else ():
                     if price := vnd_price(item["price"], PROVIDERS[row["kind"]].currency, rate):
                         sku = f"{row['kind']}:{item['sku']}"
-                        found[sku] = SupplierProduct(sku, item["name"], "account", str(price), "VND", item["stock"], "")
+                        found[sku] = SupplierProduct(sku, item["name"], "account", str(price), "VND", item["stock"],
+                                                     item.get("description", ""))
             self.provider_cache = ((rate, synced), found)
         return self.provider_cache[1]
 
@@ -424,7 +425,8 @@ class Market:
                 notes = [f"Tên: {old['name']} → {product['name']}" if old["name"] != product["name"] else "",
                          f"Giá chợ: {old['price']:,} → {price:,}" if old["price"] != price else "",
                          f"Giá tối thiểu treo: {old['min_price']:,} → {min_price:,}" if old["min_price"] != min_price else "",
-                         "Đổi mô tả" if old["description"] != product["description"] else ""]
+                         # a first description is not news: a source that starts sending them would log its whole catalog
+                         "Đổi mô tả" if old["description"] and old["description"] != product["description"] else ""]
                 if any(notes):
                     self.db.execute("INSERT INTO changes (listing_id, note, created) VALUES (?, ?, ?)",
                                     (old["id"], " · ".join(filter(None, notes)).replace(",", "."), int(time())))

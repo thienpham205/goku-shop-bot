@@ -6,7 +6,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from app.services.market import Market
-from app.services.providers import IDEMPOTENT, PROVIDERS, Unclear, amount, fetch, fulfill, vnd_price
+from app.services.providers import IDEMPOTENT, PROVIDERS, Unclear, amount, describe, fetch, fulfill, vnd_price
 from app.services.supplier import CatalogError
 
 # One balance and one catalog answer per source, in the shapes their API documents.
@@ -53,6 +53,17 @@ class ProviderTests(TestCase):
                 balance, products = fetch(kind, "key")
                 self.assertEqual((balance, [(p["sku"], p["name"], p["stock"], p["price"]) for p in products]), EXPECTED[kind])
 
+    def test_descriptions_are_plain_text_without_the_source(self):
+        self.assertEqual(describe("{pe:52}✔️<b>Full Warranty</b>\r\n{ce:54:⚡} A &amp; B\r\n\r\n\r\n\r\nĐuôi @Gmail, mail_me@mail.com\n"
+                                  "Format: <email>|<pass>"),
+                         "✔️Full Warranty\n⚡ A & B\n\nĐuôi @Gmail, mail_me@mail.com\nFormat: <email>|<pass>")
+        self.assertEqual(describe("Sỉ SLL inbox @khommovn\nBảo hành 7 ngày\nHelp: https://t.me/someone/20\n"
+                                  "Mail: https://mail.silvex-ai.com/inbox\nCuppon'sHub"), "Bảo hành 7 ngày")
+        self.assertEqual(describe({"id": "Garansi", "en": "Warranty"}, {"id": "Syarat", "en": ""}), "Warranty\n\nSyarat")
+        self.assertEqual((describe(None), describe(), describe(5), len(describe("a" * 5000))), ("", "", "", 1800))
+        data = {"ok": True, "products": [{"id": 7, "name": "GPT", "stock": 3, "price": 4, "description": "30 ngày"}]}
+        self.assertEqual(PROVIDERS["sson"].products(data)[0]["description"], "30 ngày")
+
     def test_a_source_that_answers_in_another_shape_is_an_error(self):
         with patch("app.services.providers.read", lambda *_: {"ok": True, "products": {"oops": 1}}):
             with self.assertRaises(CatalogError):
@@ -70,7 +81,8 @@ class ProviderTests(TestCase):
                 market.sync_providers()
             state = market.provider_state("chipiti")
             self.assertEqual((state["key"], state["balance"], state["error"]), (True, "500000", "chipiti trả về HTTP 500."))
-            self.assertEqual(state["products"], [{"sku": "GPT", "name": "GPT Plus", "stock": None, "price": "90000"}])
+            self.assertEqual(state["products"], [{"sku": "GPT", "name": "GPT Plus", "stock": None, "price": "90000",
+                                                  "description": ""}])
             market.configure_provider("chipiti", "", "admin")
             self.assertEqual(market.provider_state("chipiti")["products"], [])
 

@@ -1,11 +1,12 @@
 """The admin's other sources: reseller APIs read for their balance and catalog. Each answers in its own shape; this
-reads them all into one: a balance in the provider's money and products as sku, name, stock and unit price.
+reads them all into one: a balance in the provider's money and products as sku, name, stock, unit price and description.
 
 Buying follows each source's own order rules: an answer that does not
 clearly say delivered, pending or refused is never bought again unless the source promises the same reference
 returns the first order.
 """
 
+from html import unescape
 import json
 from math import ceil
 import re
@@ -57,8 +58,27 @@ def stock(value):
     return int(number) if number is not None else 0
 
 
-def item(sku, name, count, price):
-    return {"sku": str(sku), "name": " ".join(str(name or "").split())[:180], "stock": count, "price": amount(price)}
+# Shops and buyers must not learn which source a product comes from: a description line with the source's name or site,
+# or a Telegram or Zalo contact, is left out. "@gmail" and the like name a kind of mailbox, not a person.
+SOURCE_TRACE = re.compile(r"sson\b|ssondigital|cupp?on'?s? ?hub|ozora|khommo|lojinha|cmpdr|vexoran|chipiti|pod1click|silvex"
+                          r"|\b(?:t|telegram|zalo|wa)\.me\b"
+                          r"|(?<![\w.])@(?!(?:g|google|hot|proton|ya)mail|outlook|yahoo|icloud|live\b|edu\b)\w{4,}", re.I)
+MARKUP = re.compile(r"\{[pc]e:\d+(?::([^{}]*))?\}|</?(?:b|i|u|s|a|p|br|em|strong|ins|del|code|pre|span|blockquote|tg-emoji|tg-spoiler)"
+                    r"(?:\s[^<>]*)?/?>", re.I)
+
+
+def describe(*parts):
+    """A source's description as plain text. A part can be one text per language: English, else the first there is."""
+    texts = [part.get("en") or next(filter(None, part.values()), "") if isinstance(part, dict) else part for part in parts]
+    text = "\n\n".join(text.strip() for text in texts if isinstance(text, str) and text.strip())
+    text = unescape(MARKUP.sub(lambda match: match[1] or "", text))
+    kept = "\n".join(" ".join(line.split()) for line in text.splitlines() if not SOURCE_TRACE.search(line))
+    return re.sub(r"\n{3,}", "\n\n", kept).strip()[:1800].rstrip()
+
+
+def item(sku, name, count, price, *description):
+    return {"sku": str(sku), "name": " ".join(str(name or "").split())[:180], "stock": count, "price": amount(price),
+            "description": describe(*description)}
 
 
 def items(data, *keys):
@@ -81,26 +101,30 @@ PROVIDERS = {
         "Em store (SSON)", "https://ssondigitalworks.online/api/reseller", "Authorization", "USDT",
         "?action=balance", "?action=products",
         lambda data: (data.get("reseller") or {}).get("balance"),
-        lambda data: [item(p["id"], re.sub(r"\{pe:\d+\}", "", str(p.get("name") or "")), p.get("stock"), p.get("price"))
+        lambda data: [item(p["id"], re.sub(r"\{pe:\d+\}", "", str(p.get("name") or "")), p.get("stock"), p.get("price"),
+                           p.get("description"))
                       for p in items(data, "products")],
         ok=lambda data: isinstance(data, dict) and bool(data.get("ok"))),
     "cupponhub": Provider(
         "Cuppon'sHub", "https://cupponhub.shop/reseller/api/", "X-API-Key", "USDT",
         "?action=balance", "?action=products",
         lambda data: data.get("balance_usdt"),
-        lambda data: [item(p["key"], p.get("name"), p.get("stock"), p.get("price_usdt_from")) for p in items(data, "products")],
+        lambda data: [item(p["key"], p.get("name"), p.get("stock"), p.get("price_usdt_from"), p.get("description"))
+                      for p in items(data, "products")],
         ok=lambda data: isinstance(data, dict) and bool(data.get("ok"))),
     "ozoraaastore": Provider(
         "ozoraaastore", "https://api.ozoraaastore.com/api/reseller/v1", "X-API-Key", "USDT",
         "/balance", "/products",
         lambda data: (data.get("data") or {}).get("balance_usdt"),
-        lambda data: [item(p["id"], p.get("name_en") or p.get("name"), p.get("stock"), p.get("price_usdt")) for p in items(data, "data")],
+        lambda data: [item(p["id"], p.get("name_en") or p.get("name"), p.get("stock"), p.get("price_usdt"),
+                           p.get("description"), p.get("terms")) for p in items(data, "data")],
         ok=lambda data: isinstance(data, dict) and data.get("success") is True),
     "khommo": Provider(
         "KhoMMO Market", "https://api.khommo.vn/api/partner/v1", "Authorization", "VND",
         "/me", "/products?page=1&limit=500",
         lambda data: (((data.get("data") or data).get("user") or data.get("data") or data).get("wallet") or {}).get("vnd"),
-        lambda data: [item(p["id"], p.get("name"), p.get("stock") if p.get("inStock", True) else 0, p.get("priceVnd"))
+        lambda data: [item(p["id"], p.get("name"), p.get("stock") if p.get("inStock", True) else 0, p.get("priceVnd"),
+                           p.get("description"))
                       for p in khommo_items(data)],
         ok=lambda data: isinstance(data, dict) and data.get("ok") is not False),
     "lojinha": Provider(
@@ -114,21 +138,23 @@ PROVIDERS = {
         "?action=balance", "?action=products",
         lambda data: data.get("balance"),
         # products only a person can deliver cannot be bought through the API
-        lambda data: [item(p["id"], p.get("name"), p.get("stock"), p.get("price")) for p in items(data, "products")
+        lambda data: [item(p["id"], p.get("name"), p.get("stock"), p.get("price"),
+                           p.get("description_text") or p.get("description")) for p in items(data, "products")
                       if p.get("api_orderable") is not False]),
     "chipiti": Provider(
         "chipiti", "https://telebot-sale.pod1click.workers.dev/api/v1", "Authorization", "VND",
         "/me", "/products",
         lambda data: data.get("balance"),
-        lambda data: [item(p["id"], p.get("name"), p.get("stock"), p.get("price")) for p in items(data, "products")
+        lambda data: [item(p["id"], p.get("name"), p.get("stock"), p.get("price"), p.get("description"))
+                      for p in items(data, "products")
                       if (p.get("minQty") or 1) <= 1]),  # the bots sell single units
     "silvex": Provider(
         "Silvex-AI", "https://silvex-ai.com/api/public/reseller", "x-api-key", "USD",
         "/balance", "/products",
         lambda data: data.get("balance"),
         # goods delivered by hand say stock 0 with unlimited: that is not sold out
-        lambda data: [item(p["id"], p.get("title"), None if p.get("unlimited") else p.get("stock"), p.get("price"))
-                      for p in items(data, "products")],
+        lambda data: [item(p["id"], p.get("title"), None if p.get("unlimited") else p.get("stock"), p.get("price"),
+                           p.get("description")) for p in items(data, "products")],
         ok=lambda data: isinstance(data, dict) and data.get("ok") is not False),
 }
 
