@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
 
-from app.services.supplier import CatalogError, Fulfillment, NoRedirect
+from app.services.supplier import PENDING_CHECK_SECONDS, CatalogError, Fulfillment, NoRedirect
 
 
 @dataclass(frozen=True)
@@ -446,7 +446,7 @@ def outcome(result, quantity):
         # fewer lines than units is a short delivery: a person looks at it
         return Fulfillment("fulfilled" if len(result[2]) >= quantity else "review", "\n".join(result[2]), result[1][:100])
     if result[0] == "pending":
-        return Fulfillment("supplier_pending", provider_code=result[1][:100], delay=120)
+        return Fulfillment("supplier_pending", provider_code=result[1][:100], delay=PENDING_CHECK_SECONDS)
     if result[0] == "refused":
         return Fulfillment("rejected")
     raise Unclear("Nguồn không còn thấy đơn.")
@@ -485,5 +485,5 @@ def fulfill(kind, key, order, rate, test=False):
         return Fulfillment("queued", delay=60)  # only the price check raises this: nothing was bought
     except (Unclear, KeyError, AttributeError, TypeError, ValueError):
         if order["state"] == "supplier_pending":
-            return Fulfillment("supplier_pending", provider_code=code, delay=300)
+            return Fulfillment("supplier_pending", provider_code=code, delay=PENDING_CHECK_SECONDS)
         return Fulfillment("sending", delay=60) if kind in IDEMPOTENT else Fulfillment("review")

@@ -91,7 +91,7 @@ class CatalogTests(TestCase):
         job = {"state": "paid", "attempts": 1, "cost": 60000, "product_id": product.product_id,
                "order_id": "TMS123456789ABC", "purchase_data": '{"quantity":1,"customer_accounts":["example-id"]}'}
         accepted = fulfill_order("fixture", job)
-        self.assertEqual(accepted.state, "supplier_pending")
+        self.assertEqual((accepted.state, accepted.delay), ("supplier_pending", 30))  # asked about again soon
         request = call.call_args.args[0]
         self.assertEqual(request.get_method(), "POST")
         self.assertEqual(request.get_header("Idempotency-key"), job["order_id"])

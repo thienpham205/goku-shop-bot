@@ -373,6 +373,11 @@ class Fulfillment:
     delay: int = 0
 
 
+# shortcut: every order a source still works on is asked about this often, one at a time; space them out by age if
+# dozens wait at once.
+PENDING_CHECK_SECONDS = 30
+
+
 def fulfill_order(key, order, test=False):
     if test:
         return Fulfillment("fulfilled", "Đơn thử nghiệm.")
@@ -429,7 +434,7 @@ def fulfill_order(key, order, test=False):
     if purchased.get("status") in SUPPLIER_CANCELLED:
         return Fulfillment("rejected", provider_code=code)
     if purchased.get("status") == "paid" and inputs and code:
-        return Fulfillment("supplier_pending", provider_code=code, delay=300)
+        return Fulfillment("supplier_pending", provider_code=code, delay=PENDING_CHECK_SECONDS)
     if purchased.get("status") == "completed" and inputs and not result.get("delivery"):
         return Fulfillment("fulfilled", provider_code=code)
     delivery = result.get("delivery")
@@ -450,7 +455,7 @@ def fulfill_order(key, order, test=False):
 def check_supplier_order(key, code):
     url = PRODUCTS_URL.removesuffix("/products") + "/orders?" + urlencode({"orderCode": code})
     request = Request(url, headers={"Accept": "application/json", "x-buyer-key": key})
-    delay = 300
+    delay = PENDING_CHECK_SECONDS
     try:
         with build_opener(NoRedirect()).open(request, timeout=10) as response:
             result = json.loads(response.read(80_000))
