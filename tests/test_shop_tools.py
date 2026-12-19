@@ -432,6 +432,9 @@ class ShopToolsTests(TestCase):
         again()
         self.assertEqual(self.orders.get(first["code"], 200)["state"], "supplier_pending")  # waits for the seller
         self.assertEqual((market.balance("me"), [row["code"] for row in market.waiting("seller")]), (70_000, [first["code"]]))
+        self.assertEqual(market.ordered("me"), {first["code"]: "seller"})
+        self.click(f"sourceitem:{reference}")
+        self.assertIn("⏳ Tài khoản không có sẵn", self.api.sent("editMessageText")[-1]["text"])
         self.assertTrue(market.hand_over("seller", "me", first["code"], "yt-account|pw"))
         self.assertFalse(market.hand_over("seller", "me", first["code"], "again"))  # once
         again()
@@ -693,11 +696,64 @@ class ShopToolsTests(TestCase):
         self.message("/start")
         self.assertEqual(self.api.sent("sendMessage")[-1]["chat_id"], 200)
 
+    def test_customers_and_shops_hear_of_wallet_changes_made_by_hand_once(self):
+        def change(reference, delta, currency="vnd"):
+            with self.orders.db:
+                self.orders.db.execute("INSERT INTO wallet_ledger(buyer,kind,reference,delta,created,currency) VALUES (200,?,?,?,1,?)",
+                                       ("topup" if delta > 0 else "withdrawal", reference, delta, currency))
+
+        change("ADMIN-old", 90_000)
+        self.assertFalse(self.bot.process_wallet_notices())  # what happened before this feature is not announced
+        change("ADMIN-1", 50_000)
+        change("TMSW1", 10_000)  # a transfer has its own message
+        change("ADMIN-2", -20_000)
+        change("ADMIN-3", 700, "usdt")  # the Global bot's to tell
+        while self.bot.process_wallet_notices():
+            pass
+        told = [params["text"] for params in self.api.sent("sendMessage") if params["chat_id"] == 200]
+        self.assertEqual([text.split("\n")[0] for text in told],
+                         ["💰 Shop đã cộng 50.000 ₫ vào ví của bạn.", "➖ Shop đã trừ 20.000 ₫ khỏi ví của bạn."])
+        self.assertTrue(told[1].endswith("130.000 ₫"))
+
+        change("ADMIN-4", 1_000)
+        with patch.object(self.bot, "send", side_effect=TelegramError(500, "down")), self.assertRaises(TelegramError):
+            self.bot.process_wallet_notices()
+        self.assertTrue(self.bot.process_wallet_notices())  # Telegram was down: told on the next try
+
+        with TemporaryDirectory() as directory:
+            market = Market(Path(directory) / "market.sqlite3")
+            try:
+                market.adjust("me", 10_000, "cũ")
+                self.assertEqual(market.wallet_news("me")[0], [])
+                market.adjust("me", 100_000, "CK Vietcombank")
+                market.adjust("me", -30_000, "")
+                market.adjust("other", 5_000, "")
+                rows, balance = market.wallet_news("me")
+                self.assertEqual(([row["delta"] for row in rows], balance), ([100_000, -30_000], 80_000))
+                self.assertEqual(market.wallet_news("me")[0], [])
+                market.adjust("me", 1_000, "thưởng")
+                self.bot.market = market
+                self.bot.settings = replace(self.bot.settings, market_account="me")
+                self.bot.extras_at = 0
+                self.bot.process_shop_extras()
+                self.assertEqual((self.api.sent("sendMessage")[-1]["chat_id"], self.api.sent("sendMessage")[-1]["text"]),
+                                 (100, "💰 Ví chợ được cộng 1.000 ₫\nthưởng\nSố dư ví chợ: 81.000 ₫"))
+            finally:
+                market.close()
+
+    def test_waiting_source_orders_are_asked_about_less_often_when_many_wait(self):
+        for number in range(9):
+            with self.orders.db:
+                self.orders.db.execute("INSERT INTO bank_orders (code,buyer,product_id,title,amount,cost,created,state,checked_after) "
+                                       "VALUES (?,200,'x','x',1,1,1,'supplier_pending',0)", (f"W{number}",))
+        job = self.orders.next_job()
+        self.orders.finish(job, Fulfillment("supplier_pending", provider_code="P", delay=30))
+        self.assertAlmostEqual(self.orders.get(job["code"], 200)["checked_after"] - time(), 54, delta=3)
+
     def test_warranty_request_reaches_the_admin_and_the_reply_reaches_the_customer(self):
         order = self.delivered_order()
         self.bot.process_bank_work()
-        self.assertIn("🛒 Đơn mới", self.api.sent("sendMessage")[-1]["text"])
-        self.assertEqual(self.api.sent("sendMessage")[-1]["chat_id"], 100)
+        self.assertEqual({params["chat_id"] for params in self.api.sent("sendMessage")}, {200})  # no admin notice for a plain sale
         self.click("warranty")
         menu = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
         self.assertEqual([row[0]["callback_data"] for row in menu], ["wm:report", "wm:email", "wm:history"])

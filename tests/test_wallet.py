@@ -377,8 +377,7 @@ class WalletTests(TestCase):
         self.assertEqual(self.orders.balance(200), 50_500)
         to_buyer = [sent for sent in self.api.sent("sendMessage") if sent["chat_id"] == 200]
         self.assertIn("Đã cộng ví", to_buyer[-1]["text"])
-        self.assertIn("💰 Nạp ví", self.api.sent("sendMessage")[-1]["text"])  # the shop admin hears of it too
-        self.assertEqual(self.api.sent("sendMessage")[-1]["chat_id"], 100)
+        self.assertEqual(self.api.sent("sendMessage")[-1]["chat_id"], 200)  # the shop admin is not told of every deposit
         self.click(f"wt:{row['code']}", buyer=201)
         self.assertIn("Không tìm thấy", self.api.sent("sendMessage")[-1]["text"])
         self.assertEqual(self.orders.balance(201), 0)

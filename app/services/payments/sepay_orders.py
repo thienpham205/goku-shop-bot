@@ -881,7 +881,11 @@ class BankOrders:
         state = {"rejected": "review", "queued": "paid"}.get(result.state, result.state)
         current = job["state"] if job["state"] in {"supplier_pending", AWAITING_SUPPLIER_FUNDS} else "sending"
         with self.transaction():
-            refund = None
+            refund, delay = None, result.delay
+            if state == "supplier_pending":
+                # The source answers 30 lookups a minute per key, shared by every bot: ask for at most 10 from this one.
+                waiting = self.db.execute("SELECT count(*) FROM bank_orders WHERE state='supplier_pending'").fetchone()[0]
+                delay = max(delay, 6 * waiting)
             if result.state == "rejected":
                 # Refund what the buyer actually paid, from the wallet or by bank transfer.
                 paid = self.db.execute("""
@@ -897,7 +901,7 @@ class BankOrders:
                     attempts=CASE WHEN ?='paid' THEN attempts-1 ELSE attempts END,
                     delivered_at=CASE WHEN ?='fulfilled' THEN ? ELSE delivered_at END
                 WHERE code=? AND state=? AND attempts=?
-            """, (state, result.content, result.provider_code, int(time()) + result.delay,
+            """, (state, result.content, result.provider_code, int(time()) + delay,
                   state, state, int(time()), job["code"], current, job["attempts"])).rowcount
             if changed and refund:
                 self.db.execute("""
@@ -936,6 +940,24 @@ class BankOrders:
         with self.db:
             self.db.execute("UPDATE wallet_topups SET notified=?, checked_after=? WHERE code=?",
                             (sent,0 if sent else int(time())+60,code))
+
+    def wallet_notice(self):
+        """The oldest wallet change the shop made by hand that its customer was not told about, in this bot's currency;
+        the first call only remembers where the ledger is, so old changes are not announced."""
+        key = "wallet_told_" + self.currency
+        told = self.db.execute("SELECT value FROM shop_settings WHERE key=?", (key,)).fetchone()
+        if told is None:
+            self.wallet_told(self.db.execute("SELECT coalesce(max(id), 0) FROM wallet_ledger").fetchone()[0])
+            return None
+        return self.db.execute("""
+            SELECT * FROM wallet_ledger WHERE id>? AND currency=? AND kind IN ('topup','withdrawal') AND reference GLOB 'ADMIN-*'
+            ORDER BY id LIMIT 1
+        """, (int(told[0]), self.currency)).fetchone()
+
+    def wallet_told(self, ledger_id):
+        with self.db:
+            self.db.execute("INSERT INTO shop_settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            ("wallet_told_" + self.currency, str(ledger_id)))
 
     def notice(self):
         return self.db.execute("""

@@ -76,6 +76,11 @@ class SupplierProduct:
         # Preserve explicit JSON null in the cache, use infinity only for comparisons.
         return inf if self.available is None else self.available
 
+    @property
+    def not_ready(self):
+        """"Tài khoản không có sẵn": an account without a stock count, handed over by a person after it is paid."""
+        return self.group == "account" and self.available is None
+
     def stock_label(self):
         return format_stock(self.stock)
 
@@ -373,8 +378,7 @@ class Fulfillment:
     delay: int = 0
 
 
-# shortcut: every order a source still works on is asked about this often, one at a time; space them out by age if
-# dozens wait at once.
+# How soon an order a source still works on is asked about again; BankOrders.finish spaces them out when many wait.
 PENDING_CHECK_SECONDS = 30
 
 

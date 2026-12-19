@@ -711,7 +711,7 @@ class Market:
         a "manual" or "slot" product, which the seller hands over by hand."""
         if listing["database"] == SOURCE:
             product = self.source_products().get(listing["sku"])
-            return (product.group, product.stock) if product else ("account", 0)
+            return ("manual" if product.not_ready else product.group, product.stock) if product else ("account", 0)
         path = Path(listing["database"])
         if not path.is_file():
             return "account", 0
@@ -828,6 +828,24 @@ class Market:
             rows = [row for row in self.waiting(seller) if not row["told"]]
             self.db.executemany("UPDATE trades SET told=1 WHERE reseller=? AND code=?", [(row["reseller"], row["code"]) for row in rows])
         return rows
+
+    def ordered(self, reseller):
+        """{order code: its seller} of this reseller's orders a seller still has to hand over: they can be cancelled."""
+        return dict(self.db.execute("SELECT code, seller FROM trades WHERE reseller=? AND state='taking' AND manual", (reseller,)).fetchall())
+
+    def wallet_news(self, account):
+        """(ledger rows of money put into or taken from this wallet since the last call, balance now); each row comes
+        once, and the first call only remembers where the ledger is."""
+        key = "wallet_told:" + account
+        with self.transaction():
+            told = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            last = self.db.execute("SELECT coalesce(max(id), 0) FROM ledger").fetchone()[0]
+            rows = self.db.execute("SELECT * FROM ledger WHERE id>? AND account=? AND kind IN ('deposit','withdrawal') ORDER BY id",
+                                   (int(told[0]), account)).fetchall() if told else []
+            if told is None or int(told[0]) != last:
+                self.db.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                                (key, str(last)))
+            return rows, self.balance(account)
 
     def hand_over(self, seller, reseller, code, delivery):
         """The seller hands a waiting order over (delivery text), or cancels it (None: the reseller is

@@ -694,7 +694,7 @@ class ShopBot:
         unit = t("unit_slot" if product.group == "slot" else "unit_account")
         detail = (t("price_stock", price=self.money(price), stock=stock_text, unit=unit, sold=self.bank_orders.sold(product.product_id))
                   if price is not None else t("supplier_price_stock", price=product.price_label(), stock=stock_text))
-        text = f"{mark} <b>{escape(product.name)}</b>\n{detail}"
+        text = f"{mark} <b>{escape(product.name)}</b>\n{detail}" + (f"\n{t('not_ready')}" if product.not_ready else "")
         offers = product.promotion_labels(language=language) + self.promotion_labels(product, t)
         if offers:
             text += f"\n\n<b>{t('promotions')}</b>\n" + "\n".join(f"• {escape(label)}" for label in offers[:8])
@@ -1741,6 +1741,22 @@ class ShopBot:
         self.store.warranty_notified(row["code"])
         return True
 
+    def process_wallet_notices(self):
+        """Tell a customer that the shop added money to their wallet, or took some, by hand."""
+        row = self.bank_orders.wallet_notice() if self.bank_orders else None
+        if row is None:
+            return False
+        t = translator(self.store.language(row["buyer"]))
+        try:
+            self.send(row["buyer"], t("wallet_credited" if row["delta"] > 0 else "wallet_debited", amount=self.money(abs(row["delta"])),
+                                      balance=self.money(self.bank_orders.balance(row["buyer"]))))
+        except TelegramError as error:
+            if error.code in {0, 429} or error.code >= 500:
+                raise  # Telegram is unavailable: retry on a later loop
+            # The customer blocked the bot or left: there is nobody to tell.
+        self.bank_orders.wallet_told(row["id"])
+        return True
+
     def process_shop_extras(self):
         """Referral rewards and new-stock alerts, at most once a minute."""
         if not self.bank_orders or monotonic() < self.extras_at:
@@ -1748,6 +1764,11 @@ class ShopBot:
         self.extras_at = monotonic() + 60
         if self.market:
             self.market.release(due_only=True)  # held market money whose warranty period ended
+            if self.settings.admin_ids:
+                changes, balance = self.market.wallet_news(self.settings.market_account)
+                for row in changes:
+                    self.notify_admins(f"{'💰 Ví chợ được cộng' if row['delta'] > 0 else '➖ Ví chợ bị trừ'} {vnd(abs(row['delta']))}\n"
+                                       + (f"{row['note']}\n" if row["note"] else "") + f"Số dư ví chợ: {vnd(balance)}")
             if self.settings.notify_orders and self.settings.admin_ids:
                 for trade in self.market.new_waiting(self.settings.market_account):
                     self.notify_admins(f"{'🎟 Đơn slot' if trade['email'] else '⏳ Đơn giao tay'} từ chợ {trade['code']}\n"
@@ -2095,9 +2116,8 @@ class ShopBot:
                 self.bank_orders.notified(notice["code"], False)
             else:
                 self.bank_orders.notified(notice["code"], True)
-                if self.settings.notify_orders and notice["state"] in {"fulfilled", "review"}:
-                    heading = "🛒 Đơn mới" if notice["state"] == "fulfilled" else "⚠️ Đơn cần đối soát"
-                    self.notify_admins(f"{heading} {notice['code']}\n{notice['title']} ×{notice['quantity']} · "
+                if self.settings.notify_orders and notice["state"] == "review":  # only what needs the shop, not every sale
+                    self.notify_admins(f"⚠️ Đơn cần đối soát {notice['code']}\n{notice['title']} ×{notice['quantity']} · "
                                        f"{vnd(notice['amount'])}\nKhách {notice['buyer']}")
         deposit = self.bank_orders.topup_notice()
         if deposit:
@@ -2107,9 +2127,6 @@ class ShopBot:
                 self.bank_orders.topup_notified(deposit["code"], False)
             else:
                 self.bank_orders.topup_notified(deposit["code"], True)
-                if self.settings.notify_orders and deposit["state"] == "credited":
-                    credit = deposit["received_amount"] if deposit["channel"] == "sepay" else deposit["amount"]
-                    self.notify_admins(f"💰 Nạp ví {deposit['code']} · {vnd(credit)}\nKhách {deposit['buyer']}")
         job = self.bank_orders.next_job()
         if job:
             if job.get("kind") == "topup" and job["channel"] in BINANCE_CHANNELS:
@@ -2241,9 +2258,10 @@ class ShopBot:
                 self.process_catalog_sync()
                 broadcast_pending = self.process_broadcast()
                 warranty_pending = self.process_warranty_notices()
+                wallet_pending = self.process_wallet_notices()
                 if not self.global_bot:
                     self.process_shop_extras()
-                if (bank_pending or sepay_pending or broadcast_pending or warranty_pending
+                if (bank_pending or sepay_pending or broadcast_pending or warranty_pending or wallet_pending
                         or self.catalog_refreshes) and poll_timeout:
                     poll_timeout = 1
             except TelegramError as error:
