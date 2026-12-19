@@ -364,9 +364,17 @@ class ShopToolsTests(TestCase):
         self.addCleanup(market.close)
         market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("nf"), 30_000, 35_000)
         listing = market.listings()[0]
-        market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("nf"), 32_000, 35_000)
+        with patch("app.services.market.time", return_value=time() - 60):  # before this shop took it: not its news
+            market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("nf"), 31_000, 35_000)
         market.resell(listing["id"], "me", "ExampleBot")
-        self.assertEqual([row["note"] for row in market.changes("me")], ["Giá chợ: 30.000 → 32.000"])
+        market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("nf"), 32_000, 35_000)
+        self.assertEqual([row["note"] for row in market.changes("me")], ["Giá chợ: 31.000 → 32.000"])
+        product = dict(seller.product("nf"))
+        for text in ("Mô tả 1", "Mô tả 2"):  # the first description is not news, an edit keeps both texts
+            market.put("seller", "SellerBot", root / "seller.sqlite3", product | {"description": text}, 32_000, 35_000)
+        self.assertEqual([(row["note"], json.loads(row["detail"])) for row in market.changes("me")],
+                         [("Đổi mô tả", [["Mô tả", "Mô tả 1", "Mô tả 2"]]),
+                          ("Giá chợ: 31.000 → 32.000", [["Giá chợ", "31.000", "32.000"]])])
         market.configure_holds(50, 7)
         market.adjust("me", 100_000, "seed")
         job = {"product_id": MARKET_PREFIX + str(listing["id"]), "quantity": 1}

@@ -176,9 +176,10 @@ class Market:
                     if "duplicate column" not in str(error):  # another bot added it first
                         raise
         # A change note may name one reseller and keep the listing's name and seller's bot, so a removal still reaches
-        # the shops that resold the listing once the listing and its resales are gone.
+        # the shops that resold the listing once the listing and its resales are gone. detail: [[what, before, after], ...]
         change_columns = {row[1] for row in self.db.execute("PRAGMA table_info(changes)")}
-        for column, kind in (("kind", "TEXT NOT NULL DEFAULT 'changed'"), ("reseller", "TEXT"), ("name", "TEXT"), ("bot", "TEXT")):
+        for column, kind in (("kind", "TEXT NOT NULL DEFAULT 'changed'"), ("reseller", "TEXT"), ("name", "TEXT"), ("bot", "TEXT"),
+                             ("detail", "TEXT NOT NULL DEFAULT '[]'")):
             if column not in change_columns:
                 try:
                     self.db.execute(f"ALTER TABLE changes ADD COLUMN {column} {kind}")
@@ -417,19 +418,22 @@ class Market:
     def put(self, seller, bot, database, product, price, min_price):
         """List or update one of the seller's own products; product is its ShopStore row.
 
-        Resellers see the change at once; a change of name or price is also logged for them to read.
+        Resellers see the change at once; a change of name, price or description is also logged for them to read.
         """
         with self.db:
             old = self.db.execute("SELECT * FROM listings WHERE seller=? AND sku=?", (seller, product["sku"])).fetchone()
             if old:
-                notes = [f"Tên: {old['name']} → {product['name']}" if old["name"] != product["name"] else "",
-                         f"Giá chợ: {old['price']:,} → {price:,}" if old["price"] != price else "",
-                         f"Giá tối thiểu treo: {old['min_price']:,} → {min_price:,}" if old["min_price"] != min_price else "",
-                         # a first description is not news: a source that starts sending them would log its whole catalog
-                         "Đổi mô tả" if old["description"] and old["description"] != product["description"] else ""]
-                if any(notes):
-                    self.db.execute("INSERT INTO changes (listing_id, note, created) VALUES (?, ?, ?)",
-                                    (old["id"], " · ".join(filter(None, notes)).replace(",", "."), int(time())))
+                detail = [(what, before, after) for what, before, after in (
+                    ("Tên", old["name"], product["name"]),
+                    ("Giá chợ", *(f"{value:,}".replace(",", ".") for value in (old["price"], price))),
+                    ("Giá tối thiểu treo", *(f"{value:,}".replace(",", ".") for value in (old["min_price"], min_price))),
+                    # a first description is not news: a source that starts sending them would log its whole catalog
+                    ("Mô tả", old["description"], (product["description"] or "") if old["description"] else old["description"]),
+                ) if before != after]
+                if detail:
+                    note = " · ".join("Đổi mô tả" if what == "Mô tả" else f"{what}: {before} → {after}" for what, before, after in detail)
+                    self.db.execute("INSERT INTO changes (listing_id, note, created, detail) VALUES (?, ?, ?, ?)",
+                                    (old["id"], note, int(time()), json.dumps(detail, ensure_ascii=False)))
             self.db.execute("""
                 INSERT INTO listings (seller, bot, database, sku, name, description, category, price, min_price, updated)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -507,13 +511,13 @@ class Market:
         return self.db.execute("SELECT * FROM ledger WHERE account=? ORDER BY id DESC LIMIT ?", (account, limit)).fetchall()
 
     def changes(self, reseller, days=14, limit=50):
-        """What sellers changed in listings this account resells, and those they took off the market, newest first."""
+        """What sellers changed in listings since this account took them, and those they took off the market, newest first."""
         return self.db.execute("""
-            SELECT c.id, c.listing_id, c.note, c.created, c.kind, coalesce(c.name, l.name) AS name, coalesce(c.bot, l.bot) AS bot,
+            SELECT c.id, c.listing_id, c.note, c.detail, c.created, c.kind, coalesce(c.name, l.name) AS name, coalesce(c.bot, l.bot) AS bot,
                    l.database
             FROM changes AS c LEFT JOIN listings AS l ON l.id=c.listing_id
             WHERE c.created>? AND NOT coalesce(l.hidden, 0) AND (c.reseller=? OR (c.reseller IS NULL
-                AND EXISTS(SELECT 1 FROM resales AS r WHERE r.listing_id=c.listing_id AND r.reseller=?)))
+                AND EXISTS(SELECT 1 FROM resales AS r WHERE r.listing_id=c.listing_id AND r.reseller=? AND r.created<=c.created)))
             ORDER BY c.id DESC LIMIT ?
         """, (int(time()) - days * 86400, reseller, reseller, limit)).fetchall()
 
