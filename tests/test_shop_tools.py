@@ -375,6 +375,8 @@ class ShopToolsTests(TestCase):
         self.assertEqual([(row["note"], json.loads(row["detail"])) for row in market.changes("me")],
                          [("Đổi mô tả", [["Mô tả", "Mô tả 1", "Mô tả 2"]]),
                           ("Giá chợ: 31.000 → 32.000", [["Giá chợ", "31.000", "32.000"]])])
+        market.put("seller", "SellerBot", root / "seller.sqlite3", product | {"description": "Mô tả 2", "guide": "Đổi mật khẩu"}, 32_000, 35_000)
+        self.assertEqual(json.loads(market.changes("me")[0]["detail"]), [["Hướng dẫn sử dụng", "", "Đổi mật khẩu"]])
         market.configure_holds(50, 7)
         market.adjust("me", 100_000, "seed")
         job = {"product_id": MARKET_PREFIX + str(listing["id"]), "quantity": 1}

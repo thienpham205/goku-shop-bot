@@ -188,8 +188,9 @@ class Market:
                         raise
         # The admin's own market price for a source product (NULL sells it at the source price), and whether the admin
         # took it out of sight: off the market and out of every reseller's bot, which keep their settings for it.
+        # seller_guide: the guide when last listed, to tell an edit by (NULL: not known, as for source goods).
         listing_columns = {row[1] for row in self.db.execute("PRAGMA table_info(listings)")}
-        for column in ("own_price INTEGER", "hidden INTEGER NOT NULL DEFAULT 0"):
+        for column in ("own_price INTEGER", "hidden INTEGER NOT NULL DEFAULT 0", "seller_guide TEXT"):
             if column.split()[0] not in listing_columns:
                 try:
                     self.db.execute(f"ALTER TABLE listings ADD COLUMN {column}")
@@ -418,8 +419,9 @@ class Market:
     def put(self, seller, bot, database, product, price, min_price):
         """List or update one of the seller's own products; product is its ShopStore row.
 
-        Resellers see the change at once; a change of name, price or description is also logged for them to read.
+        Resellers see the change at once; a change of name, price, description or guide is also logged for them to read.
         """
+        guide = (product["guide"] or "") if "guide" in product.keys() else None
         with self.db:
             old = self.db.execute("SELECT * FROM listings WHERE seller=? AND sku=?", (seller, product["sku"])).fetchone()
             if old:
@@ -429,19 +431,21 @@ class Market:
                     ("Giá tối thiểu treo", *(f"{value:,}".replace(",", ".") for value in (old["min_price"], min_price))),
                     # a first description is not news: a source that starts sending them would log its whole catalog
                     ("Mô tả", old["description"], (product["description"] or "") if old["description"] else old["description"]),
+                    ("Hướng dẫn sử dụng", old["seller_guide"], guide if old["seller_guide"] is not None else None),
                 ) if before != after]
                 if detail:
-                    note = " · ".join("Đổi mô tả" if what == "Mô tả" else f"{what}: {before} → {after}" for what, before, after in detail)
+                    note = " · ".join(f"Đổi {what.lower()}" if what in {"Mô tả", "Hướng dẫn sử dụng"} else f"{what}: {before} → {after}"
+                                      for what, before, after in detail)
                     self.db.execute("INSERT INTO changes (listing_id, note, created, detail) VALUES (?, ?, ?, ?)",
                                     (old["id"], note, int(time()), json.dumps(detail, ensure_ascii=False)))
             self.db.execute("""
-                INSERT INTO listings (seller, bot, database, sku, name, description, category, price, min_price, updated)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO listings (seller, bot, database, sku, name, description, category, price, min_price, updated, seller_guide)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(seller, sku) DO UPDATE SET bot=excluded.bot, database=excluded.database, name=excluded.name,
                     description=excluded.description, category=excluded.category, price=excluded.price,
-                    min_price=excluded.min_price, updated=excluded.updated
+                    min_price=excluded.min_price, updated=excluded.updated, seller_guide=excluded.seller_guide
             """, (seller, bot, str(database), product["sku"], product["name"], product["description"], product["category"],
-                  price, min_price, int(time())))
+                  price, min_price, int(time()), guide))
 
     def remove(self, seller, listing_id):
         with self.db:
