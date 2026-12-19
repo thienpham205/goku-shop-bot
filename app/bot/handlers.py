@@ -56,6 +56,7 @@ MAX_QUANTITY = 1000
 MAX_SLOTS = 20
 QUICK_QUANTITIES = (1, 2, 3, 5, 10)
 LONG_DESCRIPTION = 900  # longer ones are folded
+CARD_DESCRIPTION = 2500  # what fits a product card beside its price and terms; the rest is cut
 HISTORY_BUTTONS = 10
 WARRANTY_ACCOUNTS = 20
 WARRANTY_HISTORY = 8
@@ -84,6 +85,16 @@ class TelegramError(Exception):
         self.description = description
         self.retry_after = retry_after
         super().__init__(f"Telegram API ({code})")
+
+
+def message_parts(text):
+    """Text cut at line ends into pieces that each fit one Telegram message (4096 UTF-16 units) under a short heading."""
+    parts = []
+    while len(text.encode("utf-16-le")) // 2 > 4000:
+        cut = text.rfind("\n", 1, 2000) if "\n" in text[1:2000] else 2000  # 2000 characters are at most 4000 units
+        parts.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    return parts + [text] if text else parts
 
 
 def animate(html):
@@ -703,7 +714,8 @@ class ShopBot:
             text += f"\n\n<b>{t('requirements')}</b>\n" + "\n".join(f"• {escape(label)}" for label in requirements)
         if product.description:
             fold = " expandable" if len(product.description) > LONG_DESCRIPTION else ""
-            text += f"\n<blockquote{fold}>{t('description')}\n{escape(product.description[:2500])}</blockquote>"
+            shown = product.description if len(product.description) <= CARD_DESCRIPTION else product.description[:CARD_DESCRIPTION] + "…"
+            text += f"\n<blockquote{fold}>{t('description')}\n{escape(shown)}</blockquote>"
         if choose_quantity:
             most = min(count, MAX_QUANTITY)
             text += f"\n\n{t('card_quantity', stock=most)}"
@@ -1327,7 +1339,10 @@ class ShopBot:
         if self.market and product_id.startswith(MARKET_PREFIX) and listing.isdigit():
             guide = self.market.guide(int(listing), self.settings.market_account)
         if guide:
-            self.send(chat, f"<b>{t('usage_guide')}</b>\n{escape(guide)}", parse_mode="HTML")
+            first, *rest = message_parts(guide)
+            self.send(chat, f"<b>{t('usage_guide')}</b>\n{escape(first)}", parse_mode="HTML")
+            for part in rest:
+                self.send(chat, escape(part), parse_mode="HTML")
 
     def order_history(self, chat):
         t = translator(self.store.language(chat))

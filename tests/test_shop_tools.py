@@ -11,7 +11,7 @@ from unittest.mock import patch
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from app.bot.handlers import TelegramError, can_use_button_logos
+from app.bot.handlers import TelegramError, can_use_button_logos, message_parts
 from app.config import Settings
 from app.services.market import MONTH, Market, term_months
 from app.services.shop import GLOBAL_BOT, ShopStore
@@ -112,6 +112,13 @@ class ShopToolsTests(TestCase):
         self.assertIn("Từ 3 sản phẩm: tặng thêm 1", "\n".join(self.bot.promotion_labels(product, lambda key, **kw: {
             "promotion_minimum": "Từ {quantity} sản phẩm: ", "promotion_bonus": "tặng thêm {quantity}",
             "promotion_percent": "giảm {percent}%", "promotion_price": "đơn giá {price}"}[key].format(**kw))))
+
+    def test_a_long_guide_goes_out_in_messages_telegram_accepts(self):
+        self.assertEqual(message_parts("ngắn\ngọn"), ["ngắn\ngọn"])
+        for text in ("🔥" * 5000, "\n".join(f"• Bước {number}: đăng nhập" for number in range(800))):
+            parts = message_parts(text)
+            self.assertTrue(all(0 < len(part.encode("utf-16-le")) // 2 <= 4000 for part in parts))
+            self.assertEqual("".join(parts).replace("\n", ""), text.replace("\n", ""))  # nothing is lost
 
     def test_own_stock_sells_through_the_wallet_and_delivers_from_inventory(self):
         self.store.upsert_product("netflix", "Netflix 1 tháng", 30_000)
