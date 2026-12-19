@@ -613,7 +613,7 @@ class Market:
         """Record money the operator received (positive) or paid out (negative) for an account's market wallet."""
         with self.transaction():
             if delta < 0 and self.balance(account) + delta < 0:
-                raise ValueError("Số dư ví chợ không đủ để rút.")
+                raise ValueError("Số dư ví chợ không đủ để trừ.")
             self.db.execute("INSERT INTO ledger (account, kind, reference, delta, note, created) VALUES (?, ?, ?, ?, ?, ?)",
                             (account, "deposit" if delta > 0 else "withdrawal", token_hex(8), delta, note, int(time())))
 
