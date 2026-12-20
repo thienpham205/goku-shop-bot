@@ -188,6 +188,13 @@ class ShopToolsTests(TestCase):
         product = next(item for item, _ in self.bot.source_stock()[1] if item.product_id == product_id)
         self.assertEqual((product.name, product.description), ("Netflix 1 tháng", "Dùng riêng"))
         self.assertFalse(market.rename(listing["id"], "other", "x", "", "", ""))  # only a shop that resells it
+        # The web's form is filled in with the seller's texts: what the shop leaves as it is follows the seller's edits.
+        market.rename(listing["id"], "me", "Netflix 1 tháng", "", "Mô tả của shop", "")
+        seller.upsert_product("nf", "Netflix 1 tháng BH 15 ngày", 50_000)
+        seller.set_details("nf", "Netflix", "Dùng chung", "")
+        market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("nf"), 30_000, 35_000)
+        product = next(item for item, _ in self.bot.source_stock()[1] if item.product_id == product_id)
+        self.assertEqual((product.name, product.description), ("Netflix 1 tháng BH 15 ngày", "Mô tả của shop"))
 
     def test_market_resale_delivers_from_the_seller_and_moves_market_money(self):
         root = Path(self.directory.name)

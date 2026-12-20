@@ -504,7 +504,11 @@ class Market:
                             (listing_id, reseller, bot, int(time())))
 
     def rename(self, listing_id, reseller, name, category, description, guide):
-        """The reseller's own name, brand, description and guide for a listing it resells; empty keeps the seller's."""
+        """The reseller's own name, brand, description and guide for a listing it resells; empty keeps the seller's, and so
+        does a name or description left as the seller wrote it, or the seller's later edits would never show."""
+        if listing := self.listing(listing_id):
+            name, description = ("" if own.split() == listing[key].split() else own
+                                 for own, key in ((name, "name"), (description, "description")))
         with self.db:
             return self.db.execute("""
                 UPDATE resales SET name=?, category=?, description=?, guide=? WHERE listing_id=? AND reseller=?
