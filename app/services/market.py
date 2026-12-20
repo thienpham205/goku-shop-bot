@@ -36,6 +36,7 @@ def provider_kind(sku):
     """Which other source a SOURCE listing comes from ("<kind>:<id>"), or None for the main source."""
     kind = sku.partition(":")[0]
     return kind if ":" in sku and kind in PROVIDERS else None
+FEE, FEE_DAYS = 200_000, 30  # VND for so many days of the web, from the accounts the admin charges
 WAITING = object()  # deliver(): the seller hands a "manual" product over by hand, the order waits for it
 MONTH = 30 * 86400  # one share of a hold over several months
 
@@ -145,6 +146,8 @@ class Market:
             );
             CREATE TABLE IF NOT EXISTS trusted (account TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS source_off (account TEXT PRIMARY KEY);
+            -- charged: the admin asks this account for the fee; paid_until stays when that is turned off
+            CREATE TABLE IF NOT EXISTS fees (account TEXT PRIMARY KEY, charged INTEGER NOT NULL, paid_until INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS changes (
                 id INTEGER PRIMARY KEY,
                 listing_id INTEGER NOT NULL,
@@ -208,6 +211,13 @@ class Market:
                 except sqlite3.OperationalError as error:
                     if "duplicate column" not in str(error):
                         raise
+        # A transfer that pays the fee for using the web instead of filling the market wallet.
+        if "fee" not in {row[1] for row in self.db.execute("PRAGMA table_info(deposits)")}:
+            try:
+                self.db.execute("ALTER TABLE deposits ADD COLUMN fee INTEGER NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError as error:
+                if "duplicate column" not in str(error):
+                    raise
         # A hold on a product that lasts several months is paid out a share each month (done of months, paid so far).
         hold_columns = {row[1] for row in self.db.execute("PRAGMA table_info(holds)")}
         for column in ("months INTEGER NOT NULL DEFAULT 1", "done INTEGER NOT NULL DEFAULT 0", "paid INTEGER NOT NULL DEFAULT 0"):
@@ -654,8 +664,30 @@ class Market:
             self.db.executemany("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
                                 (("binance_key", key), ("binance_secret", secret)))
 
-    def request_deposit(self, account, method, txid, usdt_units):
-        """A seller's word that they sent USDT; the wallet only moves when the operator approves it."""
+    def fee(self, account):
+        """{paid_until, due} of an account the admin charges for the web, else None."""
+        row = self.db.execute("SELECT paid_until FROM fees WHERE account=? AND charged", (account,)).fetchone()
+        return {"paid_until": row[0], "due": row[0] <= time()} if row else None
+
+    def charge_fee(self, account, charged):
+        with self.db:
+            self.db.execute("INSERT INTO fees (account, charged) VALUES (?, ?) ON CONFLICT (account) DO UPDATE SET charged=excluded.charged",
+                            (account, int(charged)))
+
+    def extend_fee(self, account):
+        """FEE_DAYS more, from the day the account is paid up to or from now; part of the caller's transaction."""
+        self.db.execute("""
+            INSERT INTO fees (account, charged, paid_until) VALUES (?, 0, ?)
+            ON CONFLICT (account) DO UPDATE SET paid_until=max(paid_until, ?) + ?
+        """, (account, int(time()) + FEE_DAYS * 86400, int(time()), FEE_DAYS * 86400))
+
+    def fee_units(self):
+        """The fee in USDT units, rounded up to a cent; None while the operator has no address or rate."""
+        settings = self.deposit_settings()
+        return -(-FEE * 100 // settings["rate"]) * (USDT_UNIT // 100) if settings["bep20"] and settings["rate"] else None
+
+    def request_deposit(self, account, method, txid, usdt_units, *, fee=False):
+        """A seller's word that they sent USDT; the wallet, or the days paid for with fee, only move when it is approved."""
         settings = self.deposit_settings()
         if method not in DEPOSIT_METHODS or not settings[method] or not settings["rate"]:
             raise ValueError("Phương thức nạp này chưa được mở.")
@@ -665,8 +697,8 @@ class Market:
         try:
             with self.transaction():
                 return self.db.execute("""
-                    INSERT INTO deposits (account, method, txid, usdt_units, amount, created) VALUES (?, ?, ?, ?, ?, ?)
-                """, (account, method, txid, usdt_units, amount, int(time()))).lastrowid
+                    INSERT INTO deposits (account, method, txid, usdt_units, amount, created, fee) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (account, method, txid, usdt_units, FEE if fee else amount, int(time()), int(fee))).lastrowid
         except sqlite3.IntegrityError:
             raise ValueError("TxID này đã được gửi xác nhận.") from None
 
@@ -677,7 +709,7 @@ class Market:
                                (*params, limit)).fetchall()
 
     def settle_deposit(self, deposit_id, approve, note=""):
-        """Approve a pending deposit, crediting the wallet once, or reject it."""
+        """Approve a pending deposit, crediting the wallet (or the days paid for) once, or reject it."""
         with self.transaction():
             row = self.db.execute("SELECT * FROM deposits WHERE id=?", (deposit_id,)).fetchone()
             if row is None or row["state"] != "pending":
@@ -685,7 +717,9 @@ class Market:
             now = int(time())
             self.db.execute("UPDATE deposits SET state=?, note=?, settled=? WHERE id=?",
                             ("approved" if approve else "rejected", note, now, deposit_id))
-            if approve:
+            if approve and row["fee"]:
+                self.extend_fee(row["account"])
+            elif approve:
                 self.db.execute("INSERT INTO ledger (account, kind, reference, delta, note, created) VALUES (?, 'deposit', ?, ?, ?, ?)",
                                 (row["account"], f"request:{deposit_id}", row["amount"],
                                  f"{DEPOSIT_METHODS[row['method']]} · {usdt_label(row['usdt_units'])} · {row['txid']}", now))

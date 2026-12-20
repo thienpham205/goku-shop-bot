@@ -516,6 +516,34 @@ class ShopToolsTests(TestCase):
         self.assertEqual(market.balance("me"), 112_500)
         self.assertEqual([(row["state"], row["amount"]) for row in market.deposits("me")], [("approved", 112_500), ("rejected", 250_000)])
 
+    def test_a_fee_transfer_buys_days_not_wallet_money(self):
+        market = Market(Path(self.directory.name) / "market.sqlite3")
+        self.addCleanup(market.close)
+        self.assertEqual((market.fee("me"), market.fee_units()), (None, None))
+        market.configure_deposits("0x" + "12" * 20, "", 26_000)
+        self.assertEqual(market.fee_units(), 7_700_000)  # 200 000 / 26 000 = 7.6923, never under the fee
+        market.charge_fee("me", True)
+        self.assertEqual(market.fee("me"), {"paid_until": 0, "due": True})
+        pay = lambda txid: market.request_deposit("me", "bep20", txid, market.fee_units(), fee=True)
+        market.settle_deposit(pay("0x01"), False)
+        self.assertTrue(market.fee("me")["due"])
+        market.settle_deposit(pay("0x01"), True)
+        month, first = 30 * 86400, market.fee("me")
+        self.assertFalse(first["due"])
+        self.assertAlmostEqual(first["paid_until"], time() + month, delta=5)
+        market.settle_deposit(pay("0x02"), True)
+        self.assertEqual(market.fee("me")["paid_until"], first["paid_until"] + month)  # paid days add up
+        market.charge_fee("me", False)
+        self.assertIsNone(market.fee("me"))
+        market.charge_fee("me", True)
+        self.assertEqual(market.fee("me")["paid_until"], first["paid_until"] + month)  # and survive a switch off and on
+        with market.db:
+            market.db.execute("UPDATE fees SET paid_until=?", (int(time()) - 10 * 86400,))
+        self.assertTrue(market.fee("me")["due"])
+        market.settle_deposit(pay("0x03"), True)
+        self.assertAlmostEqual(market.fee("me")["paid_until"], time() + month, delta=5)  # late days are not charged
+        self.assertEqual((market.balance("me"), {row["amount"] for row in market.deposits("me")}), (0, {200_000}))
+
     def test_market_withdrawals_hold_the_money_until_the_operator_pays(self):
         market = Market(Path(self.directory.name) / "market.sqlite3")
         self.addCleanup(market.close)
