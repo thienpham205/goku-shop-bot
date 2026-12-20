@@ -308,6 +308,12 @@ class ShopToolsTests(TestCase):
         self.assertEqual((listed(), market.resold("me")), ({}, []))
         market.hide_source(listing["id"], False)
         self.assertEqual(listed(), {product_id: 5})  # back at the price the reseller had set
+        market.show_source("other", False)
+        self.assertEqual(listed(), {product_id: 5})
+        market.show_source("me", False)
+        self.assertEqual((listed(), market.resold("me")), ({}, []))  # only the account it is off for
+        market.show_source("me", True)
+        self.assertEqual(listed(), {product_id: 5})
 
         self.fund(100_000)
         self.click(f"wp:{reference}:50000:12", message_id=13)

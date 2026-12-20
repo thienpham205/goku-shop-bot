@@ -144,6 +144,7 @@ class Market:
                 settled INTEGER
             );
             CREATE TABLE IF NOT EXISTS trusted (account TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS source_off (account TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS changes (
                 id INTEGER PRIMARY KEY,
                 listing_id INTEGER NOT NULL,
@@ -377,6 +378,19 @@ class Market:
             return self.db.execute("UPDATE listings SET hidden=? WHERE id=? AND database=?",
                                    (int(hidden), listing_id, SOURCE)).rowcount == 1
 
+    def source_off(self):
+        """Accounts the admin shows no source products: neither on the market nor in their bots."""
+        return {row[0] for row in self.db.execute("SELECT account FROM source_off")}
+
+    def show_source(self, account, shown):
+        """Show one account every source product or none; its settings for those it resells stay. Paid orders still go
+        through."""
+        with self.db:
+            if shown:
+                self.db.execute("DELETE FROM source_off WHERE account=?", (account,))
+            else:
+                self.db.execute("INSERT INTO source_off VALUES (?) ON CONFLICT DO NOTHING", (account,))
+
     def source_listing(self, product_id):
         """The listing behind a market product id when it is one of the admin's source products."""
         number = product_id.removeprefix(MARKET_PREFIX)
@@ -470,8 +484,9 @@ class Market:
             SELECT l.*, r.name AS own_name, r.category AS own_category, r.description AS own_description, r.guide AS guide,
                 r.trust
             FROM resales AS r JOIN listings AS l ON l.id=r.listing_id WHERE r.reseller=? AND NOT l.hidden
+                AND NOT (l.database=? AND EXISTS(SELECT 1 FROM source_off WHERE account=r.reseller))
             ORDER BY l.name COLLATE NOCASE, l.id
-        """, (reseller,)).fetchall()
+        """, (reseller, SOURCE)).fetchall()
 
     def resell(self, listing_id, reseller, bot):
         with self.db:
@@ -520,10 +535,11 @@ class Market:
             SELECT c.id, c.listing_id, c.note, c.detail, c.created, c.kind, coalesce(c.name, l.name) AS name, coalesce(c.bot, l.bot) AS bot,
                    l.database
             FROM changes AS c LEFT JOIN listings AS l ON l.id=c.listing_id
-            WHERE c.created>? AND NOT coalesce(l.hidden, 0) AND (c.reseller=? OR (c.reseller IS NULL
+            WHERE c.created>? AND NOT coalesce(l.hidden, 0)
+                AND NOT (coalesce(l.database, '')=? AND EXISTS(SELECT 1 FROM source_off WHERE account=?)) AND (c.reseller=? OR (c.reseller IS NULL
                 AND EXISTS(SELECT 1 FROM resales AS r WHERE r.listing_id=c.listing_id AND r.reseller=? AND r.created<=c.created)))
             ORDER BY c.id DESC LIMIT ?
-        """, (int(time()) - days * 86400, reseller, reseller, limit)).fetchall()
+        """, (int(time()) - days * 86400, SOURCE, reseller, reseller, reseller, limit)).fetchall()
 
     def hold_settings(self):
         values = dict(self.db.execute("SELECT key, value FROM settings WHERE key IN ('hold_percent','hold_days')").fetchall())
