@@ -60,7 +60,7 @@ def stock(value):
 
 # Shops and buyers must not learn which source a product comes from: a description line with the source's name or site,
 # or a Telegram or Zalo contact, is left out. "@gmail" and the like name a kind of mailbox, not a person.
-SOURCE_TRACE = re.compile(r"sson\b|ssondigital|cupp?on'?s? ?hub|ozora|khommo|lojinha|cmpdr|vexoran|chipiti|pod1click|silvex"
+SOURCE_TRACE = re.compile(r"sson\b|ssondigital|cupp?on'?s? ?hub|ozora|khommo|lojinha|cmpdr|vexoran|chipiti|pod1click|silvex|mailaobing"
                           r"|\b(?:t|telegram|zalo|wa)\.me\b"
                           r"|(?<![\w.])@(?!(?:g|google|hot|proton|ya)mail|outlook|yahoo|icloud|live\b|edu\b)\w{4,}", re.I)
 MARKUP = re.compile(r"\{[pc]e:\d+(?::([^{}]*))?\}|</?(?:b|i|u|s|a|p|br|em|strong|ins|del|code|pre|span|blockquote|tg-emoji|tg-spoiler)"
@@ -156,6 +156,15 @@ PROVIDERS = {
         lambda data: [item(p["id"], p.get("title"), None if p.get("unlimited") else p.get("stock"), p.get("price"),
                            p.get("description")) for p in items(data, "products")],
         ok=lambda data: isinstance(data, dict) and data.get("ok") is not False),
+    "mailaobing": Provider(
+        "Mailaobing", "https://api.mailaobing.com/v1", "Authorization", "USDT",
+        "/balance", "/products",
+        lambda data: data.get("balance"),
+        # the descriptions name the source's own price ("flat $45/account"): shops and buyers must not read it
+        lambda data: [item(p["id"], p.get("name"), p.get("available"), p.get("unit_price"),
+                           re.sub(r",?\s*(?:flat\s*)?\$\s*[0-9][0-9.,]*\s*/\s*\w+", "", str(p.get("description") or "")))
+                      for p in items(data, "products")
+                      if (p.get("min_quantity") or 1) <= 1]),  # the bots sell single units
 }
 
 
@@ -340,6 +349,21 @@ def silvex_order(data):
     raise Unclear(f"Đơn Silvex-AI ở trạng thái {status or '?'}: cần đối soát.")
 
 
+def mailaobing_order(data):
+    order = data.get("order") or data if isinstance(data, dict) else None
+    order = order if isinstance(order, dict) else {}
+    code, status = order.get("order_id") or order.get("id"), str(order.get("status") or "").lower()
+    if code and status in WAITING:
+        return "pending", str(code)
+    if code and (status in DONE or not status):
+        for k in ("accounts", "items", "delivered", "delivery", "content", "codes", "keys"):
+            entries = order.get(k) if isinstance(order.get(k), list) else [order.get(k)]
+            # only whole accounts as text: an account split into fields could lose one, such as its 2FA, on the way to the buyer
+            if all(isinstance(e, str) or isinstance(e, dict) and isinstance(e.get("content"), str) for e in entries) and (goods := lines(entries)):
+                return "delivered", str(code), goods
+    raise Unclear(f"Đơn Mailaobing ở trạng thái {status or '?'}: cần đối soát.")
+
+
 def error_code(data):
     if not isinstance(data, dict):
         return ""
@@ -403,6 +427,12 @@ def purchase(kind, key, sku, quantity, reference):
         if status in {400, 401, 404}:
             return "refused", f"HTTP {status} {error_code(data)}".strip()
         return silvex_order(data) if status in {200, 201} else unclear(status)
+    if kind == "mailaobing":
+        # It demands this header, but says nowhere that the same one returns the first order: not in IDEMPOTENT until it does.
+        status, data = call(kind, key, "/orders", {"product_id": sku, "quantity": quantity}, {"Idempotency-Key": reference})
+        if status in {400, 401, 402, 403, 404, 409, 422} and error_code(data) and "IDEMPOTENCY" not in error_code(data):
+            return "refused", f"HTTP {status} {error_code(data)}"
+        return mailaobing_order(data) if status in {200, 201, 202} else unclear(status)
     raise ValueError(kind)
 
 
@@ -464,6 +494,9 @@ def lookup(kind, key, reference, code):
     if kind == "silvex":
         status, data = call(kind, key, "/orders/" + quote(code, safe=""))
         return silvex_order(data) if status == 200 else unclear(status)
+    if kind == "mailaobing":
+        status, data = call(kind, key, "/orders/" + quote(code, safe=""))
+        return mailaobing_order(data) if status == 200 else unclear(status)
     raise ValueError(kind)
 
 

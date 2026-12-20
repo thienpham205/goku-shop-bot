@@ -27,6 +27,10 @@ ANSWERS = {
     "chipiti": ({"balance": 500000}, {"products": [{"id": "GPT", "name": "GPT Plus", "stock": None, "price": 90000}]}),
     "silvex": ({"balance": 3.3, "currency": "USD"},
                {"products": [{"id": "s1", "title": "Claude Pro", "price": 9, "stock": 0, "inStock": True, "unlimited": True}]}),
+    "mailaobing": ({"currency": "USDT", "balance_units": 4364592, "balance": "4.364592"},
+                   {"currency": "USDT", "products": [{"id": "gmail_usa", "name": "USA Gmail", "available": 204, "min_quantity": 1,
+                                                      "unit_price_units": 1485000, "unit_price": "1.485"},
+                                                     {"id": "bulk", "name": "Bulk", "available": 9, "min_quantity": 10, "unit_price": "1"}]}),
 }
 EXPECTED = {
     "sson": (Decimal("12.5"), [("7", "ChatGPT Plus", 3, Decimal("4.2"))]),
@@ -37,6 +41,7 @@ EXPECTED = {
     "vexoran": (Decimal("7"), [("u-1", "Gemini", None, Decimal("1"))]),  # not orderable through the API: left out
     "chipiti": (Decimal("500000"), [("GPT", "GPT Plus", None, Decimal("90000"))]),
     "silvex": (Decimal("3.3"), [("s1", "Claude Pro", None, Decimal("9"))]),  # unlimited is not sold out
+    "mailaobing": (Decimal("4.364592"), [("gmail_usa", "USA Gmail", 204, Decimal("1.485"))]),  # sold in tens only: left out
 }
 
 
@@ -63,6 +68,8 @@ class ProviderTests(TestCase):
         self.assertEqual((describe(None), describe(), describe(5), len(describe("a" * 5000))), ("", "", "", 1800))
         data = {"ok": True, "products": [{"id": 7, "name": "GPT", "stock": 3, "price": 4, "description": "30 ngày"}]}
         self.assertEqual(PROVIDERS["sson"].products(data)[0]["description"], "30 ngày")
+        data = {"products": [{"id": "u", "name": "Ultra", "description": "Ultra X5 (1-month plan warranty, flat $45/account)."}]}
+        self.assertEqual(PROVIDERS["mailaobing"].products(data)[0]["description"], "Ultra X5 (1-month plan warranty).")
 
     def test_a_source_that_answers_in_another_shape_is_an_error(self):
         with patch("app.services.providers.read", lambda *_: {"ok": True, "products": {"oops": 1}}):
@@ -99,6 +106,7 @@ DELIVERED = {
                 "a|1\nHướng dẫn: Đổi pass"),
     "chipiti": ({"order": {"code": "C1", "status": "delivered", "requestId": "TMS1", "items": ["a|1"]}}, "a|1"),
     "silvex": ({"order": {"orderId": "S1", "status": "Completed", "delivered": [{"title": "x", "content": "a|1"}]}}, "a|1"),
+    "mailaobing": ({"order_id": 12, "status": "completed", "accounts": ["a@gmail.com|pass|2fa"]}, "a@gmail.com|pass|2fa"),
 }
 
 
@@ -134,7 +142,7 @@ class BuyingTests(TestCase):
                 result = self.buy(kind, [(200, answer)])
                 self.assertEqual((result.state, result.content, len(self.posts)), ("fulfilled", goods, 1))
                 sent = str(self.posts[0])
-                self.assertEqual("TMS1" in sent, kind in IDEMPOTENT)  # our reference goes along wherever it is taken
+                self.assertEqual("TMS1" in sent, kind in IDEMPOTENT | {"mailaobing"})  # our reference goes along wherever it is taken
 
     def test_a_lost_answer_never_buys_twice(self):
         lost = Unclear("timeout")
@@ -143,7 +151,7 @@ class BuyingTests(TestCase):
                 first = self.buy(kind, [lost])
                 self.assertEqual(first.state, "sending" if kind in IDEMPOTENT else "review")
         # The bot stopped in the middle of buying: a source without references is left to the operator.
-        for kind in ("khommo", "silvex"):
+        for kind in ("khommo", "silvex", "mailaobing"):
             self.assertEqual((self.buy(kind, attempts=2, state="sending").state, self.posts), ("review", []))
         # A source that finds our order again delivers it without a second purchase...
         found = self.buy("chipiti", gets=(200, DELIVERED["chipiti"][0]), attempts=2, state="sending")
@@ -160,6 +168,21 @@ class BuyingTests(TestCase):
         self.assertEqual(self.buy("khommo", [(502, None)]).state, "review")
         pending = self.buy("silvex", gets=(404, None), state="supplier_pending", provider_code="S1")
         self.assertEqual((pending.state, pending.provider_code), ("supplier_pending", "S1"))
+
+    def test_mailaobing_answers(self):
+        def error(status, code):
+            return status, {"error": {"code": code, "message": "", "details": {}}}
+        for answer, state in ((error(404, "PRODUCT_NOT_FOUND"), "rejected"), (error(402, "INSUFFICIENT_BALANCE"), "rejected"),
+                              (error(409, "IDEMPOTENCY_CONFLICT"), "review"), (error(429, "RATE_LIMITED"), "review"),
+                              (error(500, "INTERNAL"), "review"), ((404, None), "review"),
+                              ((201, {"order_id": 12, "status": "processing"}), "supplier_pending"),
+                              # fields it might lose on the way to the buyer, or goods it cannot find: a person looks
+                              ((200, {"order_id": 12, "status": "completed", "accounts": [{"email": "a", "password": "b", "twofa": "c"}]}), "review"),
+                              ((200, {"order_id": 12, "status": "completed"}), "review")):
+            with self.subTest(answer):
+                self.assertEqual(self.buy("mailaobing", [answer]).state, state)
+        found = self.buy("mailaobing", gets=(200, DELIVERED["mailaobing"][0]), state="supplier_pending", provider_code="12")
+        self.assertEqual((found.state, found.content, self.posts), ("fulfilled", "a@gmail.com|pass|2fa", []))
 
     def test_a_source_that_now_costs_more_than_the_shop_pays_is_not_asked(self):
         self.assertEqual((self.buy("sson", cost=104_999).state, self.posts), ("rejected", []))  # 4.2 USDT is 105.000 đ
