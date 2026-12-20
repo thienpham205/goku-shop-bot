@@ -10,7 +10,7 @@ from app.bot.handlers import ShopBot
 from app.config import Settings
 from app.services.payments.binance import BinanceTopups
 from app.services.payments.sepay_orders import BankOrders
-from app.services.shop import ShopStore
+from app.services.shop import GLOBAL_BOT, ShopStore
 from app.services.supplier import OWN_PREFIX, Fulfillment, source_ref
 from tests.test_shop_tools import ReplyingTelegram
 from tests.test_wallet import InlineExecutor
@@ -62,6 +62,25 @@ class GlobalBotTests(TestCase):
         self.assertEqual(self.vn.bank_orders.price(self.product(self.vn)), 52_000)  # the Vietnam bot ignores it
         orders.rate = 0
         self.assertIsNone(BankOrders(self.world.store, "usdt", 0).price(self.product(self.world)))
+
+    def test_each_bot_announces_new_stock_in_its_currency(self):
+        self.vn.store.remember_customer({"id": 300, "first_name": "An"})
+        self.vn.store.remember_customer({"id": 301, "first_name": "Ben"}, GLOBAL_BOT)
+        self.vn.store.save_settings({"restock_notice": 1})
+        self.vn.process_shop_extras()
+        self.vn.store.add_stock("nf", ["acc3|pw3"])
+        self.vn.extras_at = 0
+        self.vn.process_shop_extras()
+        for bot, buyer, price in ((self.vn, 300, "Giá: 50.000 ₫"), (self.world, 301, "Price: 2.00 USDT")):
+            while bot.process_broadcast():
+                pass
+            sent, = bot.api.sent("sendMessage")
+            self.assertEqual(sent["chat_id"], buyer)
+            self.assertIn(price, sent["text"])
+        with self.vn.store.db:
+            self.vn.store.db.execute("UPDATE broadcasts SET state='sending', cursor=0, created=created-4000")
+        self.world.process_broadcast()  # the Global bot was off for an hour: old news is dropped
+        self.assertEqual((len(self.world.api.sent("sendMessage")), self.world.store.broadcast_work(GLOBAL_BOT)), (1, None))
 
     def test_each_bot_shows_only_its_own_top_ups_and_language(self):
         self.vn.wallet(300)

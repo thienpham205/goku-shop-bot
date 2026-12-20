@@ -717,22 +717,93 @@ class ShopToolsTests(TestCase):
         self.assertIn("Canva Pro", str(self.api.sent("editMessageText")[-1]["reply_markup"]))
         self.assertIn("🔥 Hot", self.api.sent("editMessageText")[-1]["text"])
 
-    def test_new_own_stock_is_announced_once(self):
+    def test_added_stock_is_announced_with_a_buy_button(self):
+        def look():
+            self.bot.extras_at = 0
+            self.bot.process_shop_extras()
+            return self.store.broadcast_work()
+
         self.store.upsert_product("nf", "Netflix riêng", 30_000)
         self.store.add_stock("nf", ["a|1"])
+        self.store.remember_customer({"id": 200, "first_name": "An"})
+        self.store.remember_customer({"id": 201, "first_name": "Ben"})
+        self.store.set_language(201, "en")
         self.store.save_settings({"restock_notice": 1})
-        self.bot.process_shop_extras()  # the first look only remembers what is there
-        self.assertIsNone(self.store.broadcast_work())
-        self.store.upsert_product("cv", "Canva Pro", 20_000)
-        self.store.add_stock("cv", ["c|1"])
-        self.bot.extras_at = 0
-        self.bot.process_shop_extras()
-        self.assertIn("• Canva Pro", self.store.broadcast_work()["text"])
-        self.assertNotIn("Netflix", self.store.broadcast_work()["text"])
+        self.assertIsNone(look())  # the first look only remembers what is there
+        self.store.add_stock("nf", ["a|2", "a|3"])
+        self.assertEqual((look()["product_id"], look()["added"]), (OWN_PREFIX + "nf", 2))
+        while self.bot.process_broadcast():
+            pass
+        an, ben = self.api.sent("sendMessage")
+        self.assertEqual(an["text"], "🎬 Netflix riêng\n➕ Thêm: 2\n📊 Tồn kho hiện tại: 3\n💵 Giá: 30.000 ₫")
+        self.assertIn("➕ Added: 2", ben["text"])
+        self.assertIsNone(look())
+        self.click(an["reply_markup"]["inline_keyboard"][0][0]["callback_data"])  # opens the product in a new message
+        self.assertIn("Netflix riêng", self.api.sent("sendMessage")[-1]["text"])
+        self.assertEqual(self.api.sent("editMessageText"), [])
+
+        with self.store.db:
+            self.store.db.execute("DELETE FROM inventory WHERE content='a|1'")
+        self.assertIsNone(look())  # a sale is not news
+        self.store.add_stock("nf", ["a|4"])
+        job = look()
+        self.store.create_broadcast("Shop nghỉ Tết")
+        self.assertEqual(self.store.broadcast_work()["text"], "Shop nghỉ Tết")  # the shop's own message goes first
         self.store.finish_broadcast(self.store.broadcast_work()["id"])
-        self.bot.extras_at = 0
-        self.bot.process_shop_extras()
-        self.assertIsNone(self.store.broadcast_work())
+        sent = len(self.api.sent("sendMessage"))
+        with self.store.db:
+            self.store.db.execute("DELETE FROM inventory")
+        self.bot.process_broadcast()  # sold out before it was sent
+        self.assertEqual((len(self.api.sent("sendMessage")), self.store.broadcast_work()), (sent, None))
+        self.assertEqual(job["added"], 1)
+        self.store.save_settings({"restock_notice": 0})
+        look()
+        self.store.add_stock("nf", ["a|5"])
+        self.assertIsNone(look())  # switched off
+
+    def test_stock_added_by_sellers_and_the_source_is_announced(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        seller = ShopStore(root / "seller.sqlite3")
+        self.addCleanup(seller.close)
+        seller.upsert_product("nf", "Netflix chợ", 30_000)
+        seller.add_stock("nf", ["n|1"])
+        market = Market(root / "market.sqlite3")
+        self.addCleanup(market.close)
+        market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("nf"), 30_000, 35_000)
+        number = market.listings()[0]["id"]
+        self.assertEqual(market.stocked("me"), ({}, set()))
+        market.resell(number, "me", "ExampleBot")
+        product_id = MARKET_PREFIX + str(number)
+        self.assertEqual(market.stocked("me"), ({product_id: 1}, set()))
+        self.orders.save_offer(product_id, 30_000, None, sale_price=45_000)
+        self.store.remember_customer({"id": 200, "first_name": "An"}, GLOBAL_BOT)
+        self.bot.market = market
+        self.bot.settings = replace(self.bot.settings, market_account="me")
+
+        def look():
+            self.bot.extras_at = 0
+            self.bot.process_shop_extras()
+            return [(row["added"], row["bot"]) for row in self.store.db.execute("SELECT * FROM broadcasts ORDER BY id")]
+
+        self.store.save_settings({"restock_notice": 1})
+        self.store.stock_added({}, {})
+        self.assertEqual(look(), [])  # taken from the market just now: nothing was added
+        seller.add_stock("nf", ["n|2"])
+        self.assertEqual(look(), [])  # the market has its own switch
+        self.store.save_settings({"market_notice": 1})
+        seller.add_stock("nf", ["n|3", "n|4"])
+        self.assertEqual(look(), [(2, GLOBAL_BOT)])  # only to bots that have customers
+
+        added = lambda count: self.store.stock_added({}, {product_id: count}, {product_id})
+        with patch("app.services.shop.time", return_value=1_000_000) as now:
+            self.store.stock_added({}, {product_id: 5})
+            now.return_value += 1900
+            self.assertEqual(added(8), {product_id: 3})
+            self.assertEqual((added(6), added(9), added(None), added(10)), ({}, {}, {}, {}))  # told a moment ago
+            now.return_value += 1900
+            self.assertEqual(added(10), {product_id: 4})  # what came since, in one message
 
     def test_blocked_customers_are_ignored_until_unblocked(self):
         self.store.set_blocked(200, True)

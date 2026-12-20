@@ -783,6 +783,25 @@ class Market:
                 return row["kind"], inf
             return row["kind"], max(0, row["stock"] - BankOrders(store).reserved(OWN_PREFIX + listing["sku"], ("paid", "sending")))
 
+    def stocked(self, reseller):
+        """({market product id: accounts in stock where the goods come from}, the ids among them of the admin's source) for
+        what this account resells. Unpaid orders are not taken off, or their end would look like new stock. None is not
+        known: no limit, handed over by hand, or not in the source's catalog now."""
+        counts, source, found = {}, set(), self.source_products()
+        for listing in self.resold(reseller):
+            product_id, stock = MARKET_PREFIX + str(listing["id"]), None
+            if listing["database"] == SOURCE:
+                source.add(product_id)
+                if item := found.get(listing["sku"]):
+                    stock = item.available
+            elif Path(listing["database"]).is_file():
+                with closing(ShopStore(listing["database"])) as store:
+                    row = store.product(listing["sku"])
+                if row and row["kind"] not in HANDMADE:
+                    stock = row["stock"]
+            counts[product_id] = stock
+        return counts, source
+
     def products(self, reseller, source=None):
         """What the reseller's bot lists: (product priced at the market price, listing).
 

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 RESERVATION_SECONDS = 20 * 60
 INVOICE_SECONDS = 30 * 60
+RESTOCK_WAIT = 30 * 60  # the admin's source restocks by itself all day: each of its products is announced at most this often
 
 
 # Kinds sold without inventory: the shop hands each paid order over by hand.
@@ -147,6 +148,12 @@ class ShopStore:
                 self.db.execute("ALTER TABLE broadcasts ADD COLUMN bot INTEGER NOT NULL DEFAULT 1")  # VN_BOT or GLOBAL_BOT
             if "text_en" not in broadcast_columns:
                 self.db.execute("ALTER TABLE broadcasts ADD COLUMN text_en TEXT")  # sent to customers who chose English
+            if "product_id" not in broadcast_columns:  # a new-stock notice: the bot writes it for each customer as it sends
+                self.db.execute("ALTER TABLE broadcasts ADD COLUMN product_id TEXT")
+                self.db.execute("ALTER TABLE broadcasts ADD COLUMN added INTEGER")
+            if "stock" not in {column["name"] for column in self.db.execute("PRAGMA table_info(restock_seen)")}:
+                self.db.execute("ALTER TABLE restock_seen ADD COLUMN stock INTEGER")  # NULL until the next look
+                self.db.execute("ALTER TABLE restock_seen ADD COLUMN told INTEGER NOT NULL DEFAULT 0")
             if "outcome" not in {column["name"] for column in self.db.execute("PRAGMA table_info(warranty_requests)")}:
                 self.db.execute("ALTER TABLE warranty_requests ADD COLUMN outcome TEXT")
 
@@ -255,18 +262,30 @@ class ShopStore:
     def customer_by_key(self, key):
         return self.db.execute("SELECT * FROM bot_customers WHERE api_key=?", (key,)).fetchone() if key else None
 
-    def newly_stocked(self, product_ids):
-        """Products in stock now that were not at the last call; the first call only remembers them."""
+    def stock_added(self, own, market, slow=()):
+        """{product id: accounts added since the last call}, from the {product id: stock} of the shop's own products and
+        of those it took from the market (None: not known now). The first call only remembers them, and so does the
+        first sight of a market product. A product in slow is told once per RESTOCK_WAIT, its additions summed up."""
+        now, added = int(time()), {}
         with self.transaction():
             seeded = self.db.execute("SELECT 1 FROM shop_settings WHERE key='restock_seeded'").fetchone()
-            seen = {row[0] for row in self.db.execute("SELECT product_id FROM restock_seen")}
-            current = set(product_ids)
-            self.db.executemany("DELETE FROM restock_seen WHERE product_id=?", [(item,) for item in seen - current])
-            self.db.executemany("INSERT INTO restock_seen VALUES (?)", [(item,) for item in current - seen])
+            seen = {row["product_id"]: row for row in self.db.execute("SELECT * FROM restock_seen")}
+            for product_id, count in (own | market).items():
+                old = seen.pop(product_id, None)
+                if count is None:
+                    continue
+                last, told = (old["stock"], old["told"]) if old else (0 if seeded and product_id in own else None, 0)
+                if last is not None and count > last:
+                    if product_id in slow and now < told + RESTOCK_WAIT:
+                        continue
+                    added[product_id], told = count - last, now
+                if old is None or count != last:
+                    self.db.execute("INSERT OR REPLACE INTO restock_seen (product_id, stock, told) VALUES (?, ?, ?)",
+                                    (product_id, count, told))
+            self.db.executemany("DELETE FROM restock_seen WHERE product_id=?", [(product_id,) for product_id in seen])
             if not seeded:
                 self.db.execute("INSERT INTO shop_settings VALUES ('restock_seeded', '1')")
-                return set()
-            return current - seen
+        return added
 
     def set_details(self, sku, category, description, guide):
         """Set a product's category (empty clears it), description and usage guide."""
@@ -430,9 +449,19 @@ class ShopStore:
             return self.db.execute("INSERT INTO broadcasts(text, photo, pin, created, bot, text_en) VALUES (?, ?, ?, ?, ?, ?)",
                                    (text, photo, int(pin), int(time()), bot, text_en)).lastrowid
 
+    def create_stock_notice(self, product_id, name, added):
+        """Tell the customers of each of the shop's bots that accounts were added to a product."""
+        with self.db:
+            self.db.execute("""
+                INSERT INTO broadcasts(text, created, bot, product_id, added)
+                SELECT ?, ?, bot, ?, ? FROM (SELECT ? AS bot UNION ALL SELECT ?)
+                WHERE EXISTS (SELECT 1 FROM bot_customers WHERE bots & bot)
+            """, (f"{name}\n➕ Thêm: {added}", int(time()), product_id, added, VN_BOT, GLOBAL_BOT))
+
     def broadcast_work(self, bot=VN_BOT):
+        """The next job; what the shop wrote goes before new-stock notices."""
         return self.db.execute("""
-            SELECT * FROM broadcasts WHERE state IN ('sending', 'unpinning') AND bot=? ORDER BY id LIMIT 1
+            SELECT * FROM broadcasts WHERE state IN ('sending', 'unpinning') AND bot=? ORDER BY product_id IS NOT NULL, id LIMIT 1
         """, (bot,)).fetchone()
 
     def broadcast_targets(self, job, limit):

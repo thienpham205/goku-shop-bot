@@ -1812,16 +1812,14 @@ class ShopBot:
                 pass  # the reward is already in the wallet; the message is only a courtesy
         if self.sync is None:
             return
-        _, stock = self.source_stock()
-        # Only the shop's own and market stock: the source catalog comes and goes too often to announce.
-        fresh = self.store.newly_stocked(product.product_id for product, _ in stock
-                                         if product.product_id.startswith((OWN_PREFIX, MARKET_PREFIX))
-                                         and not (self.market and self.market.source_listing(product.product_id)))
-        if fresh and settings.get("restock_notice") == "1":
-            names = [f"• {product.name}" for product, _ in stock if product.product_id in fresh]
-            more = f"\n… và {len(names) - 10} gói khác" if len(names) > 10 else ""
-            self.store.create_broadcast("🆕 Shop vừa có hàng mới:\n" + "\n".join(names[:10]) + more
-                                        + "\n\nMở bot và bấm Mua hàng để xem.")
+        own = {OWN_PREFIX + row["sku"]: row["stock"] for row in self.store.products(include_hidden=True, limit=-1)
+               if row["kind"] not in HANDMADE}
+        market, source = self.market.stocked(self.settings.market_account) if self.market else ({}, ())
+        added = self.store.stock_added(own, market, source)
+        for product, _ in self.source_stock()[1] if added else ():
+            product_id = product.product_id
+            if product_id in added and settings.get("restock_notice" if product_id in own else "market_notice") == "1":
+                self.store.create_stock_notice(product_id, product.name, added[product_id])
 
     def process_translations(self):
         """Ask ahead for the English of what a Global bot sells, so its buyers seldom see the original first."""
@@ -1833,6 +1831,16 @@ class ShopBot:
                      *(product.description for product in products), *(self.guide(product.product_id) for product in products)):
             self.translations.english(text or "")
 
+    def stock_notice(self, chat, product, count, added):
+        """A message telling a customer that accounts were added to a product, with a button that opens it."""
+        t = translator(self.store.language(chat))
+        brand = self.natural_brands(product)[0]
+        icon, marker = self.brand_icons.get(brand), BRAND_MARKERS.get(brand, "📦")
+        mark = f'<tg-emoji emoji-id="{icon}">{marker}</tg-emoji>' if icon else marker
+        price = self.money(self.bank_orders.price(product, buyer=chat))
+        return {"text": f"{mark} {escape(self.local(chat, product.name))}\n{t('stock_added', added=added, stock=format_stock(count), price=price)}",
+                "parse_mode": "HTML", "reply_markup": keyboard([button(t("buy_now"), f"si:{source_ref(product.product_id)}")])}
+
     def process_broadcast(self, budget=1.5):
         if self.broadcast_retry_at > monotonic():
             return True
@@ -1840,6 +1848,10 @@ class ShopBot:
         if job is None:
             return False
         targets = self.store.broadcast_targets(job, 20)
+        if job["product_id"]:  # sold out again, not for sale in this bot, or old news: the bot was off
+            entry = next((entry for entry in self.source_stock()[1] if entry[0].product_id == job["product_id"]), None) if self.sync else None
+            if entry is None or self.bank_orders.price(entry[0]) is None or job["created"] < time() - 3600:
+                targets = []
         if not targets:
             self.store.finish_broadcast(job["id"])
             return False
@@ -1860,8 +1872,8 @@ class ShopBot:
                         file_id = sent["photo"][-1]["file_id"]
                         self.store.keep_broadcast_file(job["id"], file_id)
                 else:
-                    sent = self.api.call("sendMessage", chat_id=user_id, text=text,
-                                         link_preview_options={"is_disabled": True})
+                    message = self.stock_notice(user_id, *entry, job["added"]) if job["product_id"] else {"text": text}
+                    sent = self.api.call("sendMessage", chat_id=user_id, link_preview_options={"is_disabled": True}, **message)
             except TelegramError as error:
                 if error.code in {0, 429} or error.code >= 500:
                     self.broadcast_retry_at = monotonic() + max(5, error.retry_after)

@@ -113,6 +113,8 @@ MESSAGES = {
     "allowed_terms": ("Kỳ hạn: {terms} tháng", "Available terms: {terms} months"),
     "monthly_term": ("Cần chọn kỳ hạn theo tháng", "Select a term in months"),
     "buy_now": ("🛒 Mua ngay", "🛒 Buy now"),
+    "stock_added": ("➕ Thêm: {added}\n📊 Tồn kho hiện tại: {stock}\n💵 Giá: {price}",
+                    "➕ Added: {added}\n📊 In stock: {stock}\n💵 Price: {price}"),
     "buy_wallet": ("👛 Mua qua ví", "👛 Buy with wallet"),
     "buy_quantity": ("🛒 Mua ngay · Nhập số lượng", "🛒 Buy now · Enter quantity"),
     "quantity": ("Số lượng", "Quantity"),
