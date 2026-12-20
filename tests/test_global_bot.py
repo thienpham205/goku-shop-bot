@@ -119,3 +119,35 @@ class GlobalBotTests(TestCase):
         self.vn.settings = replace(self.vn.settings, bank_webhook=True, qr_account="0000000000", qr_bank="VietinBank")
         self.click(self.vn, f"pn:{reference}:1")
         self.assertIn("'pb:", str(self.vn.api.sent("sendMessage")[-1]["reply_markup"]))
+
+    def test_english_buyers_read_english_and_the_order_keeps_the_original(self):
+        words = {"Netflix 1 tháng": "Netflix 1 month", "Không đổi mật khẩu": "Do not change the password", "Mở app": "Open the app"}
+        seen = []
+        fake = SimpleNamespace(english=lambda text: seen.append(text) or words.get(text, text))
+        self.vn.translations = self.world.translations = fake
+        self.vn.store.upsert_product("nf", "Netflix 1 tháng", 50_000)
+        self.vn.store.set_details("nf", "", "Không đổi mật khẩu", "Mở app")
+        self.world.process_translations()
+        self.assertLessEqual(set(words), set(seen))
+        reference = source_ref(OWN_PREFIX + "nf")
+        self.fund(300, 5_000_000)
+        self.world.source_listing(300, "t", "all")
+        self.assertIn("Netflix 1 month | ", str(self.world.api.sent("sendMessage")[-1]["reply_markup"]))
+        self.world.source_listing(300, "q", "month")
+        self.assertIn("Netflix 1 month | ", str(self.world.api.sent("sendMessage")[-1]["reply_markup"]))
+        self.world.source_detail(300, reference)
+        self.assertIn("Do not change the password", self.world.api.sent("sendMessage")[-1]["text"])
+        self.click(self.world, f"pn:{reference}:1")
+        token = self.world.purchase_drafts[300].token
+        self.click(self.world, f"pw:{token}")
+        code = self.world.bank_orders.activity(300)[0]["code"]
+        self.world.process_bank_work()
+        self.world.bank_order_status(300, code)
+        sent = [message["text"] for message in self.world.api.sent("sendMessage")]
+        self.assertIn("Open the app", sent[-1])
+        self.assertIn("Netflix 1 month", sent[-2])
+        self.assertIn("acc1|pw1", sent[-2])
+        self.assertFalse([text for text in seen if "acc1" in text])  # an account never goes to the translator
+        self.assertEqual(self.world.bank_orders.get(code, 300)["title"], "Netflix 1 tháng")
+        self.vn.source_detail(300, reference)  # this buyer has not chosen a language: the Vietnam bot stays Vietnamese
+        self.assertIn("Không đổi mật khẩu", self.vn.api.sent("sendMessage")[-1]["text"])

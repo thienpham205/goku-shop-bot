@@ -4,7 +4,7 @@ Bot bán hàng trực tiếp trong Telegram. Bot đồng bộ danh mục nguồn
 
 Web quản trị nằm ở repo riêng và dùng chung cơ sở dữ liệu SQLite trên máy chạy bot. [goku-shop-admin](https://github.com/thienpham205/goku-shop-admin)
 
-Trong menu Telegram, chọn **🌐 Ngôn ngữ** hoặc gửi `/lang` để chuyển giữa **Tiếng Việt** và **English**. Bot lưu lựa chọn cho từng tài khoản và dùng ngôn ngữ đó trong danh mục, ví, thanh toán và thông báo đơn hàng. Tên và mô tả sản phẩm hiển thị theo nội dung từ nhà cung cấp.
+Trong menu Telegram, chọn **🌐 Ngôn ngữ** hoặc gửi `/lang` để chuyển giữa **Tiếng Việt** và **English**. Bot lưu lựa chọn cho từng tài khoản và dùng ngôn ngữ đó trong danh mục, ví, thanh toán và thông báo đơn hàng. Khách chọn English thấy tên, mô tả và hướng dẫn sản phẩm qua Google Dịch (bản không cần khóa, bản dịch lưu trong `translations.sqlite3`); khi chưa dịch được, bot hiện nội dung gốc.
 
 ## Chạy trên Windows
 

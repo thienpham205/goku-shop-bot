@@ -347,7 +347,7 @@ class CatalogSync:
 
 class ShopBot:
     def __init__(self, api, store, settings, username, sync=None, *,
-                 brand_icons=None, menu_icons=None, executor=None, bank_orders=None):
+                 brand_icons=None, menu_icons=None, executor=None, bank_orders=None, translations=None):
         self.api = api
         self.store = store
         self.settings = self.with_admins(settings)
@@ -363,6 +363,8 @@ class ShopBot:
         self.executor = executor
         self.sepay_lookup = None
         self.bank_orders = bank_orders
+        self.translations = translations
+        self.translate_at = 0
         self.bank_job = None
         self.topup_prompts = {}
         self.crypto_topup_prompts = {}
@@ -383,6 +385,10 @@ class ShopBot:
         if self.bank_orders and self.bank_orders.currency == "usdt":
             return f"{Decimal(amount) / 100:.2f} USDT"
         return vnd(amount)
+
+    def local(self, chat, text):
+        """What a shop or seller wrote (a name, description or guide), in English for a buyer who chose English."""
+        return self.translations.english(text) if self.translations and self.store.language(chat) == "en" else text
 
     def send(self, chat, text, **params):
         return self.api.call("sendMessage", chat_id=chat, text=text,
@@ -595,7 +601,7 @@ class ShopBot:
         layout = [row for row in designed if row] + [rest[index:index + 3] for index in range(0, len(rest), 3)]
 
         def folder_button(key):
-            title, icon = self.folder_title(key, t), self.brand_icons.get(key)
+            title, icon = self.local(chat, self.folder_title(key, t)), self.brand_icons.get(key)
             if not icon and key in BRANDS:
                 title = f"{BRAND_MARKERS.get(key, '🔹')} {title}"
             return button(title, f"b:{key}", icon=icon)
@@ -609,7 +615,7 @@ class ShopBot:
         # Featured products sit under the brands, one button each.
         featured = self.featured_stock(stock)
         offers = self.bank_orders.offers() if featured else {}
-        rows += [[self.product_button(item, count, offers.get(item.product_id), f"si:{source_ref(item.product_id)}:source")]
+        rows += [[self.product_button(chat, item, count, offers.get(item.product_id), f"si:{source_ref(item.product_id)}:source")]
                  for item, count in featured]
         text = t("catalog_empty" if fetched is None else "choose_product")
         # The shop designed this menu as one screen, so it turns into pages only when Telegram could not show it whole.
@@ -622,14 +628,17 @@ class ShopBot:
         position = {product_id: index for index, product_id in enumerate(self.bank_orders.featured())} if self.bank_orders else {}
         return sorted((entry for entry in stock if entry[0].product_id in position), key=lambda entry: position[entry[0].product_id])
 
-    def product_button(self, item, count, offer, callback, *, gemini=False):
+    def product_button(self, chat, item, count, offer, callback, *, gemini=False):
         """A product in a catalog list: its name, the unit price the buyer pays and the stock left."""
         # A shop price replaces the source amount only when one is set, so multi-unit packs keep their unit price.
         custom = offer["sale_price"] if offer and shop_price(item, offer) is not None else None
         label = replace(item, amount=str(custom)).compact_price() if custom else item.compact_price()
         if self.bank_orders and self.bank_orders.currency == "usdt" and (price := self.bank_orders.price(item)) is not None:
             label = self.money(price)
-        return button(f"{listing_label(item.name, gemini=gemini)} | {label} | 📦 {format_stock(count)}", callback,
+        name = listing_label(item.name, gemini=gemini)
+        if (english := self.local(chat, gemini and gemini_button(item.name)[1] or item.name)) not in (item.name, name):
+            name = listing_label(english)
+        return button(f"{name} | {label} | 📦 {format_stock(count)}", callback,
                       icon=self.brand_icons.get(self.natural_brands(item)[0]))
 
     def source_listing(self, chat, view, key, page=0, *, message_id=None, refresh_failed=False):
@@ -641,7 +650,7 @@ class ShopBot:
             results = [entry for entry in stock if key in self.item_brands(entry[0])]
             if key == "gemini":
                 results.sort(key=lambda entry: gemini_button(entry[0].name)[0])
-            heading, back = self.folder_title(key, t), "source"
+            heading, back = self.local(chat, self.folder_title(key, t)), "source"
         elif view == "t":
             results = stock if key == "all" else [entry for entry in stock if entry[0].group == key]
             heading = t("all_products" if key == "all" else f"group_{key}")
@@ -653,7 +662,8 @@ class ShopBot:
             terms = key.split()
             results = []
             for item, count in stock:
-                haystack = search_text(f"{item.name} {self.folder_title(self.item_brands(item)[0], t)}")
+                folder = self.folder_title(self.item_brands(item)[0], t)
+                haystack = search_text(f"{item.name} {self.local(chat, item.name)} {folder} {self.local(chat, folder)}")
                 if all(term in haystack for term in terms):
                     results.append((item, count))
             heading, back = t("search_results", query=key), "source"
@@ -672,7 +682,7 @@ class ShopBot:
             return_path = f"sl:{view}:{page}:0:{key}"
             if len(f"{detail}:{return_path}") <= 64:
                 detail = f"{detail}:{return_path}"
-            rows.append([self.product_button(item, count, offers.get(item.product_id), detail,
+            rows.append([self.product_button(chat, item, count, offers.get(item.product_id), detail,
                                              gemini=view == "b" and key == "gemini")])
         stock_icon = self.menu_emoji("stock", "📊") + " " if self.menu_icons.get("stock") else ""
         text = f"<b>{escape(heading)}</b>\n{stock_icon}{t('items_in_stock', count=len(results))}"
@@ -705,7 +715,7 @@ class ShopBot:
         unit = t("unit_slot" if product.group == "slot" else "unit_account")
         detail = (t("price_stock", price=self.money(price), stock=stock_text, unit=unit, sold=self.bank_orders.sold(product.product_id))
                   if price is not None else t("supplier_price_stock", price=product.price_label(), stock=stock_text))
-        text = f"{mark} <b>{escape(product.name)}</b>\n{detail}" + (f"\n{t('not_ready')}" if product.not_ready else "")
+        text = f"{mark} <b>{escape(self.local(chat, product.name))}</b>\n{detail}" + (f"\n{t('not_ready')}" if product.not_ready else "")
         offers = product.promotion_labels(language=language) + self.promotion_labels(product, t)
         if offers:
             text += f"\n\n<b>{t('promotions')}</b>\n" + "\n".join(f"• {escape(label)}" for label in offers[:8])
@@ -713,8 +723,9 @@ class ShopBot:
         if requirements:
             text += f"\n\n<b>{t('requirements')}</b>\n" + "\n".join(f"• {escape(label)}" for label in requirements)
         if product.description:
-            fold = " expandable" if len(product.description) > LONG_DESCRIPTION else ""
-            shown = product.description if len(product.description) <= CARD_DESCRIPTION else product.description[:CARD_DESCRIPTION] + "…"
+            shown = self.local(chat, product.description)
+            fold = " expandable" if len(shown) > LONG_DESCRIPTION else ""
+            shown = shown if len(shown) <= CARD_DESCRIPTION else shown[:CARD_DESCRIPTION] + "…"
             text += f"\n<blockquote{fold}>{t('description')}\n{escape(shown)}</blockquote>"
         if choose_quantity:
             most = min(count, MAX_QUANTITY)
@@ -759,7 +770,7 @@ class ShopBot:
     def prompt_purchase_quantity(self, chat, draft, stock, *, invalid=False):
         t = translator(self.store.language(chat))
         most = min(stock, MAX_QUANTITY)
-        text = t("quantity_prompt", name=draft.product.name, price=self.money(draft.price), stock=format_stock(stock), most=most)
+        text = t("quantity_prompt", name=self.local(chat, draft.product.name), price=self.money(draft.price), stock=format_stock(stock), most=most)
         if invalid:
             text = f"{t('quantity_invalid', stock=most)}\n\n{text}"
         result = self.send(chat, text, reply_markup={"force_reply": True, "input_field_placeholder": t("quantity")})
@@ -808,7 +819,7 @@ class ShopBot:
             summary += "\n" + t("promotion_saved", amount=self.money(unit_price * quantity - total))
         if extra := self.bank_orders.bonus(product, quantity, self.bank_orders.offer(product.product_id, chat)):
             summary += "\n" + t("promotion_extra", quantity=extra)
-        text = f"<b>{escape(product.name)}</b>\n{summary}\n{t('wallet_balance')} {self.money(balance)}"
+        text = f"<b>{escape(self.local(chat, product.name))}</b>\n{summary}\n{t('wallet_balance')} {self.money(balance)}"
         rows = self.payment_rows(t, draft, total, balance, button(t("change_quantity"), f"sq:{reference}"))
         self.send(chat, text, parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
 
@@ -843,7 +854,7 @@ class ShopBot:
         draft.product, draft.price, draft.quantity, draft.prompt_id = product, price, 1, None
         draft.inputs, draft.emails = {"customer_email": emails[0]}, emails
         total, balance = price * len(emails), self.bank_orders.balance(chat)
-        lines = [f"<b>{escape(product.name)}</b>", *(f"✉️ <code>{escape(email)}</code>" for email in emails),
+        lines = [f"<b>{escape(self.local(chat, product.name))}</b>", *(f"✉️ <code>{escape(email)}</code>" for email in emails),
                  t("quantity_summary", quantity=len(emails), price=self.money(price), total=self.money(total)),
                  f"{t('wallet_balance')} {self.money(balance)}"]
         rows = self.payment_rows(t, draft, total, balance, button(t("slot_reenter"), f"sq:{source_ref(product.product_id)}"),
@@ -855,7 +866,7 @@ class ShopBot:
         quantity = draft.product.purchase_requirements.get("quantityFixed", 1)
         is_email = field == "customer_email"
         prompt = t("purchase_email_prompt" if is_email else "purchase_accounts_prompt",
-                   name=draft.product.name, quantity=quantity)
+                   name=self.local(chat, draft.product.name), quantity=quantity)
         if invalid:
             error = t("purchase_invalid_email" if is_email else "purchase_invalid_accounts", quantity=quantity)
             prompt = f"{error}\n\n{prompt}"
@@ -892,7 +903,7 @@ class ShopBot:
             self.prompt_purchase_input(chat, draft, pending[1])
             return
         draft.prompt_id = None
-        lines = [f"<b>{escape(draft.product.name)}</b>", f"{t('total')} <b>{self.money(draft.price)}</b>"]
+        lines = [f"<b>{escape(self.local(chat, draft.product.name))}</b>", f"{t('total')} <b>{self.money(draft.price)}</b>"]
         if email := draft.inputs.get("customer_email"):
             lines.append(f"{t('purchase_email_label')} <code>{escape(email)}</code>")
         if accounts := draft.inputs.get("customer_accounts"):
@@ -961,7 +972,7 @@ class ShopBot:
             return
         choice = f"{reference}:{current}" + (f":{checkout_message}" if checkout_message is not None else "")
         if method is None:
-            self.send(chat, f"<b>{escape(product.name)}</b>\n{t('total')} <b>{self.money(current)}</b>"
+            self.send(chat, f"<b>{escape(self.local(chat, product.name))}</b>\n{t('total')} <b>{self.money(current)}</b>"
                       f"\n{t('wallet_balance')} {self.money(self.bank_orders.balance(chat))}",
                       parse_mode="HTML", protect_content=True, reply_markup=keyboard(
                           [button(f"👛 {t('pay_wallet')}", f"wc:{choice}")],
@@ -981,7 +992,7 @@ class ShopBot:
         if method == "wallet_preview":
             balance = self.bank_orders.balance(chat)
             rows = [[button(t("topup"), "topup")]]
-            text = (f"<b>{escape(product.name)}</b>\n{t('pay_wallet')} <b>{self.money(current)}</b>"
+            text = (f"<b>{escape(self.local(chat, product.name))}</b>\n{t('pay_wallet')} <b>{self.money(current)}</b>"
                     f"\n{t('wallet_balance')} {self.money(balance)}")
             if balance >= current:
                 rows.insert(0, [button(t("confirm_payment"), f"wp:{choice}")])
@@ -1255,7 +1266,7 @@ class ShopBot:
 
     def send_bank_qr(self, chat, order):
         t = translator(self.store.language(chat))
-        title = f"<b>{escape(order['title'])}</b>"
+        title = f"<b>{escape(self.local(chat, order['title']))}</b>"
         if order["quantity"] > 1:
             title += f"\n{t('quantity')} <b>{order['quantity']}</b>"
         instructions = t("order_instructions")
@@ -1304,7 +1315,7 @@ class ShopBot:
             return
         paid = order["charged"] if order["charged"] is not None else order["amount"]
         lines = [f"📊 <b>{t('order_title')}</b>\n", f"🔖 {t('order_code')}: <code>{code}</code>",
-                 f"🛍 {t('order_product')}: {escape(order['title'])}", f"➕ {t('quantity')}: {order['quantity']}",
+                 f"🛍 {t('order_product')}: {escape(self.local(chat, order['title']))}", f"➕ {t('quantity')}: {order['quantity']}",
                  f"💵 {t('order_total')}: {self.paid_label(paid, order['currency'])}",
                  f"📌 {t('order_status')}: {self.order_state(t, order)}",
                  f"🗓 {t('order_time')}: {datetime.fromtimestamp(order['created'], VN_TIME):%d/%m/%Y %H:%M}"]
@@ -1331,25 +1342,27 @@ class ShopBot:
             return
         if length > 5600:
             self.api.call("sendDocument", chat_id=chat, document=content.encode("utf-8"), parse_mode="HTML", protect_content=True,
-                          caption=t("delivery_file", name=escape(order["title"]), order=code))
-        product_id = order["product_id"]
-        own = product_id.startswith(OWN_PREFIX) and self.store.product(product_id.removeprefix(OWN_PREFIX))
-        guide = own["guide"] if own else ""
-        listing = product_id.removeprefix(MARKET_PREFIX)
-        if self.market and product_id.startswith(MARKET_PREFIX) and listing.isdigit():
-            guide = self.market.guide(int(listing), self.settings.market_account)
-        if guide:
-            first, *rest = message_parts(guide)
+                          caption=t("delivery_file", name=escape(self.local(chat, order["title"])), order=code))
+        if guide := self.guide(order["product_id"]):
+            first, *rest = message_parts(self.local(chat, guide))
             self.send(chat, f"<b>{t('usage_guide')}</b>\n{escape(first)}", parse_mode="HTML")
             for part in rest:
                 self.send(chat, escape(part), parse_mode="HTML")
+
+    def guide(self, product_id):
+        """The usage guide sent with an order of an own or market product."""
+        listing = product_id.removeprefix(MARKET_PREFIX)
+        if self.market and product_id.startswith(MARKET_PREFIX) and listing.isdigit():
+            return self.market.guide(int(listing), self.settings.market_account)
+        own = product_id.startswith(OWN_PREFIX) and self.store.product(product_id.removeprefix(OWN_PREFIX))
+        return own["guide"] if own else ""
 
     def order_history(self, chat):
         t = translator(self.store.language(chat))
         rows = []
         for row in self.bank_orders.activity(chat, HISTORY_BUTTONS):
             title = row["title"] or t("wallet_topup")
-            label = (f"{row['code']} - {title[:40]} - {self.paid_label(row['paid'], row['currency'])} "
+            label = (f"{row['code']} - {self.local(chat, title)[:40]} - {self.paid_label(row['paid'], row['currency'])} "
                      f"({datetime.fromtimestamp(row['created'], VN_TIME):%d/%m %H:%M})")
             rows.append([button(label, f"{'bo' if row['title'] else 'wt'}:{row['code']}",
                                 icon=self.brand_icons.get(product_brand(title)) if row["title"] else None)])
@@ -1364,7 +1377,7 @@ class ShopBot:
         rows = [t("history_columns").split("|")]
         for row in self.bank_orders.activity(chat):
             state = self.order_state(t, {**dict(row), "buyer": chat}).partition(" ")[2] if row["title"] else t("wallet_topup")
-            rows.append([row["code"], row["title"] or t("wallet_topup"), row["quantity"],
+            rows.append([row["code"], self.local(chat, row["title"] or t("wallet_topup")), row["quantity"],
                          f"{Decimal(row['paid']) / 100:.2f}" if row["currency"] == "usdt" else row["paid"], row["currency"].upper(),
                          state, f"{datetime.fromtimestamp(row['created'], VN_TIME):%d/%m/%Y %H:%M}", row["delivery"] or ""])
         self.api.call("sendDocument", chat_id=chat, document=workbook(rows, (20, 45, 10, 14, 9, 28, 18, 60)),
@@ -1612,7 +1625,7 @@ class ShopBot:
     def warranty_action(self, chat, action):
         t = translator(self.store.language(chat))
         if action == "report":
-            rows = [[button(f"🛠 {row['title'][:40]}", f"wq:{row['code']}")] for row in self.bank_orders.delivered(chat)[:6]]
+            rows = [[button(f"🛠 {self.local(chat, row['title'])[:40]}", f"wq:{row['code']}")] for row in self.bank_orders.delivered(chat)[:6]]
             self.ask_warranty(chat, "accounts", None, f"{t('warranty_accounts', max=WARRANTY_ACCOUNTS)}\n\n"
                               f"🔍 {t('warranty_by_order')}", rows)
         elif action == "email":
@@ -1626,7 +1639,7 @@ class ShopBot:
             for row in rows:
                 state = "open" if row["state"] == "open" else row["outcome"] or "fixed"
                 entry = (f"<b>{row['code']}</b> · {datetime.fromtimestamp(row['created'], VN_TIME):%d/%m/%Y}\n"
-                         f"{escape((row['title'] or '')[:60])}\n{t('warranty_state_' + state)}")
+                         f"{escape(self.local(chat, row['title'] or '')[:60])}\n{t('warranty_state_' + state)}")
                 # a replacement account is read in full from its order, so the reply is not repeated here
                 if row["reply"] and state in {"fixed", "refunded"}:
                     entry += f": {escape(row['reply'][:200])}{'…' if len(row['reply']) > 200 else ''}"
@@ -1809,6 +1822,16 @@ class ShopBot:
             more = f"\n… và {len(names) - 10} gói khác" if len(names) > 10 else ""
             self.store.create_broadcast("🆕 Shop vừa có hàng mới:\n" + "\n".join(names[:10]) + more
                                         + "\n\nMở bot và bấm Mua hàng để xem.")
+
+    def process_translations(self):
+        """Ask ahead for the English of what a Global bot sells, so its buyers seldom see the original first."""
+        if not self.global_bot or not self.translations or self.sync is None or monotonic() < self.translate_at:
+            return
+        self.translate_at = monotonic() + 300
+        products = [product for product, _ in self.source_stock()[1]]
+        for text in (*self.folder_names.values(), *(product.name for product in products),
+                     *(product.description for product in products), *(self.guide(product.product_id) for product in products)):
+            self.translations.english(text or "")
 
     def process_broadcast(self, budget=1.5):
         if self.broadcast_retry_at > monotonic():
@@ -2271,6 +2294,7 @@ class ShopBot:
                 poll_timeout = 0 if not self.global_bot and self.process_payment_work() else 8
                 sepay_pending = self.process_sepay_lookup()
                 self.process_catalog_sync()
+                self.process_translations()
                 broadcast_pending = self.process_broadcast()
                 warranty_pending = self.process_warranty_notices()
                 wallet_pending = self.process_wallet_notices()

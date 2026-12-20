@@ -14,6 +14,7 @@ from app.config import DATA, DOTENV, INSTANCE_DIR, ROOT, SHARED_DOTENV, Settings
 from app.services.payments.sepay_orders import BankOrders
 from app.services.shop import ShopStore
 from app.services.supplier import CatalogError, SupplierCatalog, fetch_products
+from app.services.translate import Translations
 
 
 def config_revision():
@@ -98,6 +99,8 @@ def main():
         # A bot that sells through the market reads the admin's source catalog beside the market database.
         catalog = SupplierCatalog(Path(settings.market_db).with_name("source.sqlite3") if settings.market_db and settings.market_account
                                   else DATA / "canboso.sqlite3")
+        translations = Translations(Path(settings.market_db).with_name("translations.sqlite3") if settings.market_db
+                                    else DATA / "translations.sqlite3")  # one file for the bots of this server
         store = ShopStore(path)
         if settings.region == "global":
             store.default_language = "en"
@@ -124,7 +127,7 @@ def main():
                     (ROOT / ".polling-ready").touch()
 
                 ShopBot(api, store, settings, identity["username"], sync,
-                        brand_icons=brand_icons, menu_icons=menu_icons, executor=executor,
+                        brand_icons=brand_icons, menu_icons=menu_icons, executor=executor, translations=translations,
                         bank_orders=BankOrders(store, *(("usdt", settings.binance.rate if settings.binance else 0)
                                                          if settings.region == "global" else ()))).run(configuration_reloader(revision, identity["id"]),
                                                           on_ready=ready if INSTANCE_DIR else None, refresh_branding=branding)
