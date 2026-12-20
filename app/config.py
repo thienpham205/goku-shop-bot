@@ -17,9 +17,29 @@ DOTENV = ROOT / ".env"
 SHARED_DOTENV = Path(os.environ["GOKU_SHARED_ENV"]) if os.environ.get("GOKU_SHARED_ENV") else None
 
 
+# The group and the channel customers must join before they can use the bot. Each bot has its own.
+JOIN_KEYS = {"JOIN_GROUP": "group", "JOIN_CHANNEL": "channel"}
+
+
+def join_place(value):
+    """(link, chat Telegram can be asked about) of a public link or @name, or of an invite link followed by the chat's ID."""
+    site = r"(?:https?://)?(?:t|telegram)\.me/"
+    if found := re.fullmatch(rf"(?:{site}|@)([A-Za-z][A-Za-z0-9_]{{3,31}})/?", value):
+        return f"https://t.me/{found[1]}", f"@{found[1]}"
+    found = re.fullmatch(rf"{site}(?:\+|joinchat/)([A-Za-z0-9_-]{{8,64}})/?(?:\s+(-[0-9]{{5,16}}))?", value)
+    if not found:
+        raise ValueError("Link chưa đúng. Dán link dạng https://t.me/ten_nhom.")
+    if not found[2]:
+        raise ValueError("Link mời kín cần thêm ID ở phía sau, ví dụ https://t.me/+AbCdEf123456 -1001234567890.")
+    return f"https://t.me/+{found[1]}", int(found[2])
+
+
 def read_config():
     values = {}
     for path in (SHARED_DOTENV, DOTENV):
+        if path == DOTENV:
+            for key in JOIN_KEYS:
+                values.pop(key, None)
         if path and path.exists():
             for line in path.read_text(encoding="utf-8-sig").splitlines():
                 key, separator, value = line.partition("=")
@@ -57,6 +77,7 @@ class Settings:
     # setup with a SePay bank account UUID has the bot ask SePay instead (sepay.ready).
     bank_webhook: bool = False
     admin_usernames: frozenset = frozenset()
+    join: tuple = ()  # (kind, link, chat) customers must join first
 
     @classmethod
     def load(cls):
@@ -88,6 +109,7 @@ class Settings:
             raise ValueError("BOT_WELCOME phải là chuỗi JSON.") from None
         if not isinstance(welcome, str) or len(welcome) > 600:
             raise ValueError("BOT_WELCOME phải là văn bản tối đa 600 ký tự.")
+        join = tuple((kind, *join_place(value)) for key, kind in JOIN_KEYS.items() if (value := values.get(key, "").strip()))
         pay2s = values.get("PAYMENT_PROVIDER", "").strip() == "pay2s"
         bank_webhook = bool(values.get("PAY2S_TOKEN" if pay2s else "SEPAY_API_TOKEN", "").strip())
         return cls(token, admins, name[:64], chat or None, support, test,
@@ -101,4 +123,5 @@ class Settings:
                    values.get("NOTIFY_ORDERS", "1") == "1", values.get("NOTIFY_WARRANTY", "1") == "1",
                    values.get("NOTIFY_SOLDOUT", "1") == "1", values.get("MARKET_DB", "").strip(),
                    values.get("MARKET_ACCOUNT", "").strip(),
-                   "global" if values.get("BOT_REGION", "").strip().lower() == "global" else "vn", bank_webhook, admin_usernames)
+                   "global" if values.get("BOT_REGION", "").strip().lower() == "global" else "vn", bank_webhook, admin_usernames,
+                   join)

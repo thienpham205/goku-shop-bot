@@ -374,6 +374,8 @@ class ShopBot:
         self.warranty_prompts = {}
         self.broadcast_retry_at = 0
         self.extras_at = 0
+        self.joined = {}  # customer -> (the places asked for, until when the answer holds)
+        self.join_unreadable = set()  # links whose members the bot may not see, told to the admins once
 
     @property
     def global_bot(self):
@@ -413,6 +415,48 @@ class ShopBot:
         except TelegramError as error:
             if "message is not modified" not in error.description.lower():
                 raise
+
+    def places_to_join(self, chat):
+        """The shop's group and channel this customer still has to join, as (kind, link). A place the bot cannot look
+        into holds nobody back; the admins are told."""
+        places = self.settings.join
+        known, until = self.joined.get(chat, ((), 0))
+        if not places or chat in self.settings.admin_ids or (known == places and until > monotonic()):
+            return []
+        missing = []
+        for kind, link, place in places:
+            try:
+                member = self.api.call("getChatMember", chat_id=place, user_id=chat, request_timeout=4)
+            except TelegramError as error:
+                if re.search("PARTICIPANT_ID_INVALID|USER_NOT_PARTICIPANT|(user|member) not found", error.description, re.IGNORECASE):
+                    missing.append((kind, link))
+                elif error.code in {400, 403} and link not in self.join_unreadable:
+                    self.join_unreadable.add(link)
+                    self.notify_admins(f"⚠️ Bot không kiểm tra được khách đã vào {link} chưa, nên đang cho khách dùng bot bình thường.\n"
+                                       "Hãy thêm bot làm quản trị viên ở đó.")
+                continue
+            self.join_unreadable.discard(link)
+            if not (member["status"] in {"creator", "administrator", "member"}
+                    or member["status"] == "restricted" and member.get("is_member")):
+                missing.append((kind, link))
+        if not missing:
+            self.joined[chat] = (places, monotonic() + 300)
+        return missing
+
+    def ask_to_join(self, chat, places, start="", message_id=None):
+        """start is what the customer opened the bot with, to go on with once they have joined."""
+        t = translator(self.store.language(chat))
+        rows = [[{"text": t(f"join_{kind}"), "url": link}] for kind, link in places]
+        rows.append([button(t("join_done"), f"joined:{start}" if len(start) <= 57 else "joined:")])  # 64 bytes at most
+        self.show(chat, t("join_first", shop=escape(self.settings.shop_name)), rows, message_id, parse_mode="HTML")
+
+    def added_to_chat(self, change):
+        """Tell an admin who made the bot an administrator somewhere the ID the web asks for with an invite link."""
+        place, admin = change["chat"], change["from"]["id"]
+        if (place["type"] != "private" and change["new_chat_member"]["status"] == "administrator"
+                and admin in self.settings.admin_ids):
+            self.send(admin, f"✅ Bot đã là quản trị viên của <b>{escape(place.get('title', ''))}</b>\nID: <code>{place['id']}</code>",
+                      parse_mode="HTML")
 
     def language_menu(self, chat, message_id=None):
         current = self.store.language(chat)
@@ -1912,18 +1956,28 @@ class ShopBot:
         action, _, value = query.get("data", "").partition(":")
         message_id = None if message.get("photo") else message.get("message_id")
         refresh = parse_source_listing(value) if action == "rs" and private_message and type(message_id) is int else None
-        toast = ({"text": translator(self.store.language(chat))("refresh_products_loading")} if refresh else {})
+        allowed = private_message and (not self.store.is_blocked(chat) or chat in self.settings.admin_ids)
+        to_join = self.places_to_join(chat) if allowed else []
+        t = translator(self.store.language(chat))
+        toast = ({"text": t("join_missing"), "show_alert": True} if to_join and action == "joined" else
+                 {"text": t("refresh_products_loading")} if refresh and not to_join else {})
         self.api.call("answerCallbackQuery", callback_query_id=query["id"], **toast)
-        if not private_message or (self.store.is_blocked(chat) and chat not in self.settings.admin_ids):
+        if not allowed:
             return
         self.warranty_prompts.pop(chat, None)
         self.store.remember_customer(query["from"], GLOBAL_BOT if self.global_bot else VN_BOT)
+        if to_join:
+            # the join message itself is edited to what is left; any other message stays as it was
+            self.ask_to_join(chat, to_join, value if action == "joined" else "", message_id if action == "joined" else None)
+            return
         if refresh:
             self.refresh_source_listing(chat, message_id, refresh)
             return
         self.catalog_refreshes.pop((chat, message_id), None)
-        if action == "home":
+        if action == "home" or (action == "joined" and not value):
             self.home(chat, message_id)
+        elif action == "joined":
+            self.update({"message": {"chat": message["chat"], "from": query["from"], "text": f"/start {value}"}})
         elif action == "lang":
             if not value:
                 self.language_menu(chat, message_id)
@@ -2027,6 +2081,9 @@ class ShopBot:
         if "callback_query" in update:
             self.callback(update["callback_query"])
             return
+        if "my_chat_member" in update:
+            self.added_to_chat(update["my_chat_member"])
+            return
         message = update.get("message", {})
         if message.get("chat", {}).get("type") != "private":
             return
@@ -2046,6 +2103,12 @@ class ShopBot:
             self.store.mark_refunded(refund["telegram_payment_charge_id"])
             return
         text = message.get("text", "").strip()
+        if self.bank_orders and (inviter := re.fullmatch(r"/start ref([0-9]{1,15})", text)):
+            self.bank_orders.refer(chat, int(inviter[1]))
+        if to_join := self.places_to_join(chat):
+            start = re.fullmatch(r"/start ((?:buy|item|source)_\S+)", text)
+            self.ask_to_join(chat, to_join, start[1] if start else "")
+            return
         replied = message.get("reply_to_message", {})
         sender = replied.get("from", {})
         bot_reply = sender.get("is_bot") and sender.get("username", "").casefold() == self.username.casefold()
@@ -2097,10 +2160,6 @@ class ShopBot:
             self.show_product(chat, args[5:])
         elif command == "/start" and re.fullmatch(r"source_[a-f0-9]{24}", args):
             self.source_detail(chat, args[7:])
-        elif command == "/start" and re.fullmatch(r"ref[0-9]{1,15}", args):
-            if self.bank_orders:
-                self.bank_orders.refer(chat, int(args[3:]))
-            self.home(chat)
         elif command == "/start":
             self.home(chat)
         elif command == "/lang":
@@ -2288,7 +2347,7 @@ class ShopBot:
                         self.sync.future.cancel()
                     self.sync.configure(*source)
                 updates = self.api.call("getUpdates", offset=offset, timeout=poll_timeout, limit=30, request_timeout=15,
-                                        allowed_updates=["message", "callback_query", "pre_checkout_query"])
+                                        allowed_updates=["message", "callback_query", "pre_checkout_query", "my_chat_member"])
                 if on_ready is not None:
                     on_ready()
                     on_ready = None

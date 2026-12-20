@@ -12,7 +12,7 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from app.bot.handlers import TelegramError, can_use_button_logos, message_parts
-from app.config import Settings
+from app.config import Settings, join_place, read_config
 from app.services.market import MONTH, Market, term_months
 from app.services.shop import GLOBAL_BOT, ShopStore
 from app.services.supplier import MARKET_PREFIX, OWN_PREFIX, Fulfillment, SupplierCatalog, SupplierProduct, source_ref
@@ -662,6 +662,71 @@ class ShopToolsTests(TestCase):
         self.assertEqual(self.orders.create_wallet_order(200, self.product, 55_000, None, supplier_balance=10**6)[0], "price")
         status, order = self.orders.create_wallet_order(200, self.product, 45_000, None, supplier_balance=10**6)
         self.assertEqual((status, order["amount"]), ("created", 45_000))
+
+    def test_customers_join_the_shops_group_and_channel_first(self):
+        group, channel = ("group", "https://t.me/nhom_shop", "@nhom_shop"), ("channel", "https://t.me/+AbCdEf123", -1001234567890)
+        self.store.remember_customer({"id": 300, "first_name": "Mời"})
+        members = {}
+        reply = self.api.call
+
+        def call(method, **params):
+            if method != "getChatMember":
+                return reply(method, **params)
+            status = members.get(params["chat_id"], "left")
+            if isinstance(status, TelegramError):
+                raise status
+            return {"status": status}
+        self.api.call = call
+        self.message("/start", buyer=301)
+        self.assertNotIn("joined:", str(self.api.calls[-1]))  # nothing asked while neither link is filled in
+        self.bot.settings = replace(self.bot.settings, join=(group, channel))
+        self.message("/start", buyer=100)  # nor of an admin
+        self.assertNotIn("joined:", str(self.api.calls[-1]))
+
+        self.message("/start ref300", buyer=301)
+        asked = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual([row[0].get("url") for row in asked], [group[1], channel[1], None])
+        self.assertFalse(self.orders.refer(301, 200))  # who invited them is kept already
+        self.message("/start item_gpt", buyer=301)
+        self.assertEqual(self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][-1][0]["callback_data"], "joined:item_gpt")
+        self.click("shop:0", buyer=301)
+        self.assertIn("joined:", str(self.api.calls[-1]))
+        members["@nhom_shop"] = "member"
+        self.click("joined:item_gpt", buyer=301)  # only one of the two
+        self.assertTrue(self.api.sent("answerCallbackQuery")[-1]["show_alert"])
+        self.assertEqual([row[0].get("url") for row in self.api.sent("editMessageText")[-1]["reply_markup"]["inline_keyboard"]],
+                         [channel[1], None])
+        members[-1001234567890] = "member"
+        with patch.object(self.bot, "show_product") as product:
+            self.click("joined:item_gpt", buyer=301)
+        product.assert_called_once_with(301, "gpt")
+        self.click("joined:", buyer=301)
+        self.assertIn("shop:0", str(self.api.sent("editMessageText")[-1]))
+
+        # A place the bot may not look into keeps nobody out, and the admins hear of it once.
+        members["@nhom_shop"] = TelegramError(400, "Bad Request: member list is inaccessible")
+        for buyer in (302, 303):
+            self.message("/start", buyer=buyer)
+            self.assertIn("shop:0", str(self.api.sent("sendMessage")[-1]))
+        self.assertEqual(sum("không kiểm tra được" in sent["text"] for sent in self.api.sent("sendMessage")), 1)
+        self.bot.update({"my_chat_member": {"chat": {"id": -1009, "type": "channel", "title": "Kênh"}, "from": {"id": 100},
+                                            "new_chat_member": {"status": "administrator"}}})
+        self.assertIn("<code>-1009</code>", self.api.sent("sendMessage")[-1]["text"])
+
+    def test_join_links(self):
+        for value in ("https://t.me/nhom_shop", "t.me/nhom_shop/", "@nhom_shop"):
+            self.assertEqual(join_place(value), ("https://t.me/nhom_shop", "@nhom_shop"))
+        self.assertEqual(join_place("https://t.me/+AbCdEf123456 -1001234567890"), ("https://t.me/+AbCdEf123456", -1001234567890))
+        for value in ("https://t.me/+AbCdEf123456", "https://evil.example/nhom_shop", "https://t.me/c/123/4", "javascript:alert(1)"):
+            with self.assertRaises(ValueError):
+                join_place(value)
+        with TemporaryDirectory() as folder:
+            shared, own = Path(folder) / "shared", Path(folder) / "own"
+            shared.write_text("SHOP_NAME=A\nJOIN_GROUP=@nhom_viet\n", encoding="utf-8")
+            own.write_text("JOIN_CHANNEL=@global_news\n", encoding="utf-8")
+            with patch("app.config.SHARED_DOTENV", shared), patch("app.config.DOTENV", own):
+                values = read_config()  # the Global bot asks for its own places only
+            self.assertEqual((values["SHOP_NAME"], values.get("JOIN_GROUP"), values["JOIN_CHANNEL"]), ("A", None, "@global_news"))
 
     def test_topups_earn_the_running_bonus(self):
         self.store.save_settings({"topup_bonus_percent": 10, "topup_bonus_min": 100_000, "topup_bonus_until": 0})

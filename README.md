@@ -26,6 +26,7 @@ Cần Python 3.10 trở lên. Bot dùng thư viện chuẩn và SQLite.
 
 4. Mở chat riêng với bot, nhấn **Start**, rồi gửi `/id`. Điền ID trả về vào `ADMIN_IDS` và khởi động lại bot. Nếu cần nhiều quản trị viên, phân cách các ID bằng dấu phẩy. Gửi `/admin` để xem lệnh quản trị.
 5. Muốn tự động đăng thông báo, thêm bot làm quản trị viên kênh với quyền đăng bài rồi điền `ANNOUNCE_CHAT`, ví dụ `@kenh_cua_hang` hoặc ID số `-100…` của kênh riêng. Nút Hỗ trợ dẫn tới @username đầu tiên trong `ADMIN_IDS` (nhận cả ID số và @username). Sau khi đổi `.env`, khởi động lại bot.
+   Muốn khách phải tham gia nhóm/kênh trước khi dùng bot, thêm bot làm quản trị viên ở đó rồi điền `JOIN_GROUP` và/hoặc `JOIN_CHANNEL` (`https://t.me/ten_nhom`; link mời kín thì thêm ID phía sau: `https://t.me/+… -100…`). Để trống thì bot dùng như bình thường. Bot Global không dùng chung hai ô này với bot Việt Nam.
 
 ## Tạo sản phẩm và nhập kho
 

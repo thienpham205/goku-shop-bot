@@ -15,6 +15,14 @@ MESSAGES = {
     "wallet": ("👛 Ví", "👛 Wallet"),
     "sepay_admin": ("🧾 Đối soát SePay", "🧾 SePay reconciliation"),
     "menu": ("🏠 Menu", "🏠 Menu"),
+    "join_first": ("👋 <b>Chào mừng bạn đến với {shop}!</b>\n\n🔒 Bạn cần tham gia bên dưới để mở khóa các chức năng của bot.\n"
+                   "👇 Tham gia xong, bấm <b>Tôi đã tham gia</b>.",
+                   "👋 <b>Welcome to {shop}!</b>\n\n🔒 Please join below to unlock the bot.\n"
+                   "👇 Once you have joined, tap <b>I have joined</b>."),
+    "join_group": ("👥 Tham gia nhóm", "👥 Join the group"),
+    "join_channel": ("📣 Tham gia kênh", "📣 Join the channel"),
+    "join_done": ("✅ Tôi đã tham gia", "✅ I have joined"),
+    "join_missing": ("Bạn chưa tham gia đủ. Hãy tham gia rồi bấm lại nhé.", "You have not joined yet. Please join, then tap again."),
     "back": ("👈 Quay lại", "👈 Back"),
     "catalog": ("Danh mục", "Catalog"),
     "catalog_back": ("👈 Danh mục", "👈 Catalog"),
