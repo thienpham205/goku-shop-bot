@@ -172,6 +172,15 @@ CUSTOM_FOLDER = re.compile(r"f[1-9][0-9]{0,3}")
 MAX_FOLDER_ROW = 4
 
 
+def saved(settings, key, kind):
+    """A JSON setting of the given kind, or an empty one."""
+    try:
+        value = json.loads(settings.get(key) or "null")
+    except ValueError:
+        value = None
+    return value if isinstance(value, kind) else kind()
+
+
 def folder_design(settings):
     """The catalog menu the shop designed in the web admin, from its settings.
 
@@ -179,11 +188,7 @@ def folder_design(settings):
     folder names (a custom folder exists only while it has one) and product id -> the folder it was moved to.
     """
     def load(key, kind):
-        try:
-            value = json.loads(settings.get(key) or "null")
-        except ValueError:
-            value = None
-        return value if isinstance(value, kind) else kind()
+        return saved(settings, key, kind)
 
     names = {key: name.strip()[:40] for key, name in load("folder_names", dict).items()
              if (key in BRANDS or CUSTOM_FOLDER.fullmatch(key)) and isinstance(name, str) and name.strip()}
@@ -191,6 +196,16 @@ def folder_design(settings):
     rows = [[key for key in row if known(key)][:MAX_FOLDER_ROW] for row in load("folder_rows", list) if isinstance(row, list)]
     assign = {product: key for product, key in load("folder_assign", dict).items() if isinstance(product, str) and known(key)}
     return [row for row in rows if row], names, assign
+
+
+def folder_look(settings):
+    """(icons, order): the brand whose animated icon a folder shows instead of its own, and the order the shop gave the
+    products inside a folder (product ids; the rest follow in the usual order)."""
+    folder = lambda key: isinstance(key, str) and (key in BRANDS or CUSTOM_FOLDER.fullmatch(key))
+    icons = {key: brand for key, brand in saved(settings, "folder_icons", dict).items() if folder(key) and brand in BRANDS}
+    order = {key: [item for item in items if isinstance(item, str)][:500] for key, items in saved(settings, "folder_order", dict).items()
+             if folder(key) and isinstance(items, list)}
+    return icons, order
 
 
 def brand_sort_key(brand):

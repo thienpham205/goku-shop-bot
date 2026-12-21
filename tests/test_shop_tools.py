@@ -788,6 +788,18 @@ class ShopToolsTests(TestCase):
         self.click("b:f1")
         self.assertIn("Canva Pro", str(self.api.sent("editMessageText")[-1]["reply_markup"]))
         self.assertIn("🔥 Hot", self.api.sent("editMessageText")[-1]["text"])
+        # The shop's icon for a folder, and its order for the products inside one.
+        self.store.upsert_product("cv2", "Canva Edu", 10_000)
+        self.store.add_stock("cv2", ["c|2"])
+        self.store.save_settings({"folder_icons": '{"f1": "netflix"}',
+                                  "folder_order": json.dumps({"f1": [OWN_PREFIX + "cv", OWN_PREFIX + "cv2"]}),  # against A-Z
+                                  "folder_assign": json.dumps({OWN_PREFIX + "cv": "f1", OWN_PREFIX + "cv2": "f1"})})
+        self.bot.brand_icons = {"netflix": "42"}
+        folders()
+        self.assertEqual(self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]["icon_custom_emoji_id"], "42")
+        self.click("b:f1")
+        listed = [entry["text"] for row in self.api.sent("editMessageText")[-1]["reply_markup"]["inline_keyboard"] for entry in row]
+        self.assertLess(next(i for i, text in enumerate(listed) if "Canva Pro" in text), next(i for i, text in enumerate(listed) if "Canva Edu" in text))
 
     def test_added_stock_is_announced_with_a_buy_button(self):
         def look():

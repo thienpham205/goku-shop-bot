@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from app.bot.i18n import EN_ORDER_STATES, EN_TOPUP_STATES, LANGUAGES, MESSAGES, translator
 from app.bot.navigation import (
-    BRAND_KEYS, BRAND_MARKERS, BRANDS, CUSTOM_FOLDER, brand_sort_key, folder_design, gemini_button, listing_brands,
+    BRAND_KEYS, BRAND_MARKERS, BRANDS, CUSTOM_FOLDER, brand_sort_key, folder_design, folder_look, gemini_button, listing_brands,
     listing_label, product_brand, search_text,
 )
 from app.config import APP_DIR
@@ -356,6 +356,7 @@ class ShopBot:
         self.brand_icons = brand_icons or {}
         self.own_brands = {}  # own or market product id -> brand key its seller chose, refreshed by source_stock
         self.folder_rows, self.folder_names, self.folder_assign = [], {}, {}  # the shop's menu design, refreshed there too
+        self.folder_icons, self.folder_order = {}, {}
         self.market = Market(settings.market_db) if settings.market_db and settings.market_account else None
         self.menu_icons = menu_icons or {}
         self.api.animated = bool(self.menu_icons)
@@ -575,7 +576,9 @@ class ShopBot:
         self.show(chat, text, rows, message_id, parse_mode="HTML")
 
     def source_stock(self, snapshot=None):
-        self.folder_rows, self.folder_names, self.folder_assign = folder_design(self.store.settings())
+        settings = self.store.settings()
+        self.folder_rows, self.folder_names, self.folder_assign = folder_design(settings)
+        self.folder_icons, self.folder_order = folder_look(settings)
         fetched, catalog = self.sync.catalog.load() if snapshot is None else snapshot
         # With a market, the catalog is the admin's source: it reaches the bot only as market goods the shop took.
         products = [] if self.market else catalog
@@ -645,7 +648,7 @@ class ShopBot:
         layout = [row for row in designed if row] + [rest[index:index + 3] for index in range(0, len(rest), 3)]
 
         def folder_button(key):
-            title, icon = self.local(chat, self.folder_title(key, t)), self.brand_icons.get(key)
+            title, icon = self.local(chat, self.folder_title(key, t)), self.brand_icons.get(self.folder_icons.get(key, key))
             if not icon and key in BRANDS:
                 title = f"{BRAND_MARKERS.get(key, '🔹')} {title}"
             return button(title, f"b:{key}", icon=icon)
@@ -694,6 +697,8 @@ class ShopBot:
             results = [entry for entry in stock if key in self.item_brands(entry[0])]
             if key == "gemini":
                 results.sort(key=lambda entry: gemini_button(entry[0].name)[0])
+            if order := self.folder_order.get(key):
+                results.sort(key=lambda entry: order.index(entry[0].product_id) if entry[0].product_id in order else len(order))
             heading, back = self.local(chat, self.folder_title(key, t)), "source"
         elif view == "t":
             results = stock if key == "all" else [entry for entry in stock if entry[0].group == key]
