@@ -51,6 +51,25 @@ class GlobalBotTests(TestCase):
         bot.callback({"id": "click", "from": {"id": buyer}, "data": value,
                       "message": {"chat": {"id": buyer, "type": "private"}, "message_id": 12}})
 
+    def test_gemini_logo_and_quantity_selection_in_both_shops(self):
+        products = (("api50", "Gemini API 50$", 145_000), ("api30", "Gemini API 30$", 120_000),
+                    ("veo", "VEO3 45000 Credits 1M", 118_000))
+        for sku, name, price in products:
+            self.vn.store.upsert_product(sku, name, price)
+            self.vn.store.add_stock(sku, ["sample"])
+            reference = source_ref(OWN_PREFIX + sku)
+            for region, bot in self.bots.items():
+                with self.subTest(region=region, sku=sku):
+                    bot.brand_icons = {"gemini": "5436264767973014496"}
+                    self.click(bot, f"si:{reference}:sl:b:0:0:gemini")
+                    card = bot.api.sent("editMessageText")[-1]
+                    self.assertIn('<tg-emoji emoji-id="5436264767973014496">🤖</tg-emoji>', card["text"])
+                    choice = card["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                    self.assertEqual(choice, f"pn:{reference}:1")
+                    self.click(bot, choice)
+                    options = bot.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+                    self.assertTrue(any(row[0]["callback_data"].startswith("pw:") for row in options))
+
     def test_prices_convert_at_the_rate_unless_the_shop_sets_a_usdt_price(self):
         orders = self.world.bank_orders
         self.assertEqual(self.vn.bank_orders.price(self.product(self.vn)), 50_000)

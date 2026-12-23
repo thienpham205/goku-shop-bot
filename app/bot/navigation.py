@@ -110,7 +110,7 @@ BRANDS["other"] = "Khác"
 BRAND_KEYS = {label: key for key, label in BRANDS.items()}
 
 BRAND_MARKERS = {
-    "chatgpt": "✳️", "gemini": "✦", "antigravity": "🌈", "canva": "🎨", "capcut": "✂️", "netflix": "🎬", "youtube": "▶️",
+    "chatgpt": "✳️", "gemini": "🤖", "antigravity": "🌈", "canva": "🎨", "capcut": "✂️", "netflix": "🎬", "youtube": "▶️",
     "adguard": "🛡️", "adobe": "🔺", "apple": "🍎", "icloud": "☁️", "autodesk": "📐", "aws": "☁️", "brain_fm": "🎧",
     "claude": "☀️", "codex": "⌨️", "coursera": "🎓", "crunchyroll": "🍥", "cursor": "◈", "deepseek": "🐋",
     "discord": "🎮", "dreamina": "💫", "duolingo": "🦉", "elevenlabs": "🎙️", "elser_ai": "🎞️", "expressvpn": "🛡️",
