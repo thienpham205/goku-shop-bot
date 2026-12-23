@@ -314,6 +314,32 @@ class CatalogTests(TestCase):
                       "data": turn[-1]["callback_data"]})
         self.assertEqual(turn[-1]["callback_data"], "source:1")
 
+    def test_refresh_without_a_key_shows_the_saved_catalog(self):
+        with patch("app.services.supplier.time", return_value=10):  # synced long ago, by the server
+            self.catalog.save(parse_products(response()))
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = ShopStore(Path(directory.name) / "shop.sqlite3")
+        self.addCleanup(store.close)
+        api = FakeTelegram()
+        executor = Mock()
+        bot = ShopBot(api, store, Settings("", frozenset(), "Tiệm", None, "", True), "ExampleBot",
+                      CatalogSync(self.catalog, executor, "", 0))
+        bot.source_catalog(101)
+        rows = api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        refresh, = rows[-2]
+        self.assertIn("Cập nhật sản phẩm", refresh["text"])
+        self.assertEqual(refresh["callback_data"], "sourcerefresh:0")
+        bot.callback({"id": "main", "from": {"id": 101}, "data": refresh["callback_data"],
+                      "message": {"chat": {"id": 101}, "message_id": 9}})
+        self.assertEqual(api.sent("answerCallbackQuery")[-1]["text"], "Đang cập nhật sản phẩm…")
+        self.assertEqual(api.sent("editMessageText")[-1]["reply_markup"]["inline_keyboard"], rows)
+
+        bot.callback({"id": "list", "from": {"id": 101}, "data": "rs:b:0:0:canva",
+                      "message": {"chat": {"id": 101}, "message_id": 9}})
+        executor.submit.assert_not_called()
+        self.assertNotIn("Chưa cập nhật được", api.sent("editMessageText")[-1]["text"])
+
     def test_refresh_product_list_shares_sync_and_edits_each_requested_message(self):
         with patch("app.services.supplier.time", return_value=10):
             self.catalog.save(parse_products(response()))

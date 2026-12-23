@@ -513,7 +513,8 @@ class ShopBot:
         if self.sync is None:
             return
         fetched, _ = self.sync.catalog.load()
-        if fetched and time() - fetched <= CATALOG_FRESH_SECONDS:
+        # A bot with no source key of its own cannot fetch: the server syncs the sources, so the saved data is the latest.
+        if not self.sync.key or (fetched and time() - fetched <= CATALOG_FRESH_SECONDS):
             self.source_listing(chat, *listing, message_id=message_id)
         elif self.sync.request_refresh():
             self.catalog_refreshes[chat, message_id] = (listing, fetched)
@@ -658,6 +659,7 @@ class ShopBot:
             footer.append([button(t("search"), "sourcefind"), button(t("by_type"), "sourcetypes")])
         if not self.bank_orders and self.store.products(limit=1, in_stock=True):
             footer.append([button(t("local_stock"), "shop:0")])
+        footer.append([self.refresh_button(t, f"sourcerefresh:{page}")])
         footer.append([button(t("menu"), "home")])
         # Featured products sit under the brands, one button each.
         featured = self.featured_stock(stock)
@@ -674,6 +676,10 @@ class ShopBot:
         """The featured entries of the stock, in the order the shop set."""
         position = {product_id: index for index, product_id in enumerate(self.bank_orders.featured())} if self.bank_orders else {}
         return sorted((entry for entry in stock if entry[0].product_id in position), key=lambda entry: position[entry[0].product_id])
+
+    def refresh_button(self, t, callback):
+        icon = self.menu_icons.get("refresh")
+        return button(t("refresh_products") if icon else f"🔄 {t('refresh_products')}", callback, icon=icon)
 
     def product_button(self, chat, item, count, offer, callback, *, gemini=False):
         """A product in a catalog list: its name, the unit price the buyer pays and the stock left."""
@@ -720,10 +726,7 @@ class ShopBot:
         footer = [button(t("catalog_back"), back)]
         if view == "q":
             footer.append(button(t("search_again"), "sourcefind"))
-        refresh_icon = self.menu_icons.get("refresh")
-        refresh = button(t("refresh_products") if refresh_icon else f"🔄 {t('refresh_products')}",
-                         f"rs:{view}:{page}:0:{key}", icon=refresh_icon)
-        footer_rows = [footer, [refresh]]
+        footer_rows = [footer, [self.refresh_button(t, f"rs:{view}:{page}:0:{key}")]]
         offers = self.bank_orders.offers() if self.bank_orders else {}
         rows = []
         for item, count in results:
@@ -1965,7 +1968,7 @@ class ShopBot:
         to_join = self.places_to_join(chat) if allowed else []
         t = translator(self.store.language(chat))
         toast = ({"text": t("join_missing"), "show_alert": True} if to_join and action == "joined" else
-                 {"text": t("refresh_products_loading")} if refresh and not to_join else {})
+                 {"text": t("refresh_products_loading")} if (refresh or action == "sourcerefresh") and not to_join else {})
         self.api.call("answerCallbackQuery", callback_query_id=query["id"], **toast)
         if not allowed:
             return
@@ -2028,7 +2031,7 @@ class ShopBot:
             self.request_warranty(chat, value)
         elif action == "wa" and (choice := re.fullmatch(r"(TMS[0-9A-F]{12}):([0-9]{1,2}|all)", value)):
             self.request_warranty(chat, choice[1], choice[2])
-        elif action in {"source", "sourceopen", "sourcenew"}:
+        elif action in {"source", "sourceopen", "sourcenew", "sourcerefresh"}:
             if not value or SOURCE_PAGE.fullmatch(value):
                 self.source_catalog(chat, None if action == "sourcenew" else message_id, int(value or 0))
         elif action in {"sourcetypes", "sourcetypesnew"}:
