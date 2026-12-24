@@ -109,17 +109,18 @@ FEATURED_BRANDS = ("chatgpt", "gemini", "canva", "capcut", "netflix", "youtube")
 BRANDS["other"] = "Khác"
 BRAND_KEYS = {label: key for key, label in BRANDS.items()}
 
+# Each is an emoji: the bot sends it inside <tg-emoji>, and Telegram refuses a message whose custom emoji wraps other text.
 BRAND_MARKERS = {
-    "chatgpt": "✳️", "gemini": "✦", "antigravity": "🌈", "canva": "🎨", "capcut": "✂️", "netflix": "🎬", "youtube": "▶️",
+    "chatgpt": "✳️", "gemini": "✨", "antigravity": "🌈", "canva": "🎨", "capcut": "✂️", "netflix": "🎬", "youtube": "▶️",
     "adguard": "🛡️", "adobe": "🔺", "apple": "🍎", "icloud": "☁️", "autodesk": "📐", "aws": "☁️", "brain_fm": "🎧",
-    "claude": "☀️", "codex": "⌨️", "coursera": "🎓", "crunchyroll": "🍥", "cursor": "◈", "deepseek": "🐋",
+    "claude": "☀️", "codex": "⌨️", "coursera": "🎓", "crunchyroll": "🍥", "cursor": "🖱️", "deepseek": "🐋",
     "discord": "🎮", "dreamina": "💫", "duolingo": "🦉", "elevenlabs": "🎙️", "elser_ai": "🎞️", "expressvpn": "🛡️",
     "facebook": "🔵", "figma": "🖍️", "flora_ai": "🌿", "fpt_play": "🟠", "freepik": "🖼️", "galaxy_play": "🌌",
     "gamma": "📊", "genspark": "⚡", "github": "🐙", "gmail": "✉️", "google_cloud": "🌤️", "google_one": "1️⃣",
-    "gpm_login": "🔑", "grok": "◉", "heygen": "🗣️", "higgsfield": "🎥", "hma_vpn": "🛡️", "hotspot_shield": "🛡️",
-    "iqiyi": "🟢", "jetbrains": "💻", "kahoot": "❓", "kaspersky": "🛡️", "kimi": "🌙", "kling": "🎞️", "krea": "✦",
+    "gpm_login": "🔑", "grok": "🤖", "heygen": "🗣️", "higgsfield": "🎥", "hma_vpn": "🛡️", "hotspot_shield": "🛡️",
+    "iqiyi": "🟢", "jetbrains": "💻", "kahoot": "❓", "kaspersky": "🛡️", "kimi": "🌙", "kling": "🎞️", "krea": "🖌️",
     "leonardo_ai": "🖼️", "linkedin": "💼", "locket": "💛", "lovable": "💜", "mb_bank": "🏦", "meitu": "🌸",
-    "microsoft_365": "🪟", "minimax": "✦", "muse_ai": "🎛️", "newtake": "🎬", "nordvpn": "🏔️", "norton_vpn": "✅",
+    "microsoft_365": "🪟", "minimax": "🌀", "muse_ai": "🎛️", "newtake": "🎬", "nordvpn": "🏔️", "norton_vpn": "✅",
     "notion": "📝", "openart": "🎨", "outlook": "📧", "perplexity": "🔍", "pia_vpn": "🔒", "proton": "🟣",
     "purevpn": "🛡️", "qwen": "💠", "runway": "🎞️", "scribd": "📖", "seedance": "🎥", "spotify": "🎧", "studocu": "📚",
     "suno": "🎵", "surfshark": "🌊", "telegram": "✈️", "tiktok": "🎵", "tv360": "📺", "vidiq": "📈", "vieon": "📺",

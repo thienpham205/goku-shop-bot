@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from app.bot.handlers import (
     CATALOG_BUTTON_LIMIT, CATALOG_PAGE, CatalogSync, ShopBot,
 )
-from app.bot.navigation import BRANDS, product_brand
+from app.bot.navigation import BRAND_MARKERS, BRANDS, product_brand
 from app.config import Settings
 from app.services.shop import ShopStore
 from app.services.supplier import (
@@ -313,6 +313,12 @@ class CatalogTests(TestCase):
         bot.callback({"id": "turn", "from": {"id": 101}, "message": {"chat": {"id": 101}, "message_id": 9},
                       "data": turn[-1]["callback_data"]})
         self.assertEqual(turn[-1]["callback_data"], "source:1")
+
+    def test_brand_markers_are_emoji(self):
+        # A product card wraps the marker in <tg-emoji>: Telegram refuses the card when it is not an emoji (✦, ◈, ◉).
+        for key, marker in BRAND_MARKERS.items():
+            with self.subTest(key):
+                self.assertTrue(ord(marker[0]) >= 0x1F000 or "\ufe0f" in marker or marker in "⚡❓✅✨", marker)
 
     def test_refresh_without_a_key_shows_the_saved_catalog(self):
         with patch("app.services.supplier.time", return_value=10):  # synced long ago, by the server

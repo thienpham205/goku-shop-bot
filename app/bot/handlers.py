@@ -2395,4 +2395,4 @@ class ShopBot:
         try:
             self.update(update)
         except TelegramError as error:
-            LOG.warning("Telegram chưa thực hiện được yêu cầu (%s)", error.code)
+            LOG.warning("Telegram chưa thực hiện được yêu cầu (%s): %s", error.code, error.description)
