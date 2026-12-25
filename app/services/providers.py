@@ -60,10 +60,10 @@ def stock(value):
 
 # Shops and buyers must not learn which source a product comes from: a description line with the source's name or site,
 # or a Telegram or Zalo contact, is left out. "@gmail" and the like name a kind of mailbox, not a person.
-SOURCE_TRACE = re.compile(r"sson\b|ssondigital|cupp?on'?s? ?hub|ozora|khommo|lojinha|cmpdr|vexoran|chipiti|pod1click|silvex|mailaobing"
+SOURCE_TRACE = re.compile(r"sson\b|ssondigital|cupp?on'?s? ?hub|ozora|khommo|lojinha|cmpdr|vexoran|chipiti|pod1click|silvex|mailaobing|dooms ?bot|tgshop|all ?ai ?store"
                           r"|\b(?:t|telegram|zalo|wa)\.me\b"
                           r"|(?<![\w.])@(?!(?:g|google|hot|proton|ya)mail|outlook|yahoo|icloud|live\b|edu\b)\w{4,}", re.I)
-MARKUP = re.compile(r"\{[pc]e:\d+(?::([^{}]*))?\}|</?(?:b|i|u|s|a|p|br|em|strong|ins|del|code|pre|span|blockquote|tg-emoji|tg-spoiler)"
+MARKUP = re.compile(r"\{[pc]e:\d+(?::([^{}]*))?\}|\[emoji:\d+\]|</?(?:b|i|u|s|a|p|br|em|strong|ins|del|code|pre|span|blockquote|tg-emoji|tg-spoiler)"
                     r"(?:\s[^<>]*)?/?>", re.I)
 
 
@@ -94,6 +94,13 @@ def khommo_items(data):
     # the list sits in data, or in data.products / data.items
     data = data.get("data", data)
     return items(data.get("products", data.get("items")) if isinstance(data, dict) else data)
+
+
+def doomsbot_text(product):
+    """Its instructions mostly repeat the description, which can be cut short: then the instructions alone say it all."""
+    texts = [str(product.get(k) or "") for k in ("description", "instructions")]
+    short, full = (re.sub(r"\W+", "", text) for text in texts)
+    return texts[1:] if short in full else texts
 
 
 PROVIDERS = {
@@ -165,7 +172,22 @@ PROVIDERS = {
                            re.sub(r",?\s*(?:flat\s*)?\$\s*[0-9][0-9.,]*\s*/\s*\w+", "", str(p.get("description") or "")))
                       for p in items(data, "products")
                       if (p.get("min_quantity") or 1) <= 1]),  # the bots sell single units
+    "doomsbot": Provider(
+        "Doomsbot", "https://doomsbot.store/api/public/v1", "X-API-Key", "USDT",
+        "/balance", "/products",
+        lambda data: data.get("balance"),
+        lambda data: [item(p["id"], p.get("name"), 0 if p.get("in_stock") is False else None if p.get("unlimited") else p.get("stock"),
+                           p.get("price"), *doomsbot_text(p)) for p in items(data, "products")],
+        ok=lambda data: isinstance(data, dict) and data.get("success") is True),
+    "tgshop": Provider(
+        "TGShop", "https://api.allaistore.com/api/v1/shops/1", "Authorization", "VND",
+        "/account", "/products?page=1&limit=100",
+        lambda data: data["data"].get("balance_vnd"),
+        lambda data: [item(p["id"], p.get("name"), p.get("stock"), p.get("price_vnd"), p.get("description"), p.get("terms"))
+                      for p in items(data, "data", "items")],
+        ok=lambda data: isinstance(data, dict) and data.get("ok") is True),
 }
+PAGE_SIZES = {"khommo": 500, "tgshop": 100}  # the catalogs that come in pages
 
 
 class Unclear(Exception):
@@ -214,10 +236,10 @@ def fetch(kind, key):
     balance = fetch_balance(kind, key)
     try:
         products = provider.products(read(kind, key, provider.products_path))
-        page = 1
-        while kind == "khommo" and len(products) == page * 500 and page < 20:
+        page, size = 1, PAGE_SIZES.get(kind)
+        while size and len(products) == page * size and page < 20:
             page += 1
-            products += provider.products(read(kind, key, f"/products?page={page}&limit=500"))
+            products += provider.products(read(kind, key, f"/products?page={page}&limit={size}"))
     except (KeyError, AttributeError, TypeError):
         raise CatalogError(f"Danh mục của {provider.name} không đúng định dạng.") from None
     unique = {product["sku"]: product for product in products if product["sku"] and product["name"]}
@@ -235,9 +257,9 @@ def fetch_balance(kind, key):
 # anything else raises Unclear, and the order is never bought twice from it.
 
 # Sources where sending the same reference again returns the first order instead of buying again.
-IDEMPOTENT = {"sson", "cupponhub", "ozoraaastore", "lojinha", "vexoran", "chipiti"}
+IDEMPOTENT = {"sson", "cupponhub", "ozoraaastore", "lojinha", "vexoran", "chipiti", "doomsbot", "tgshop"}
 # Sources that find an order by our own reference, so a lost answer is looked up before anything is sent again.
-FINDS_BY_REFERENCE = {"ozoraaastore", "lojinha", "vexoran", "chipiti"}
+FINDS_BY_REFERENCE = {"ozoraaastore", "lojinha", "vexoran", "chipiti", "tgshop"}
 DONE = {"completed", "complete", "success", "succeeded", "delivered", "done"}
 WAITING = {"pending", "processing", "queued", "in_progress", "waiting", "delivering", "needs_admin"}
 
@@ -364,6 +386,31 @@ def mailaobing_order(data):
     raise Unclear(f"Đơn Mailaobing ở trạng thái {status or '?'}: cần đối soát.")
 
 
+def doomsbot_order(data):
+    order = data.get("order") or data if isinstance(data, dict) and data.get("success") is True else None
+    order = order if isinstance(order, dict) else {}
+    code, status = order.get("order_id") or order.get("id"), str(order.get("status") or "").lower()
+    if code and (not status or status in DONE | WAITING):
+        goods = lines(order.get("codes"))
+        # an order without its codes yet exists all the same: look it up again
+        return ("delivered", str(code), goods) if goods and status not in WAITING else ("pending", str(code))
+    raise Unclear(f"Đơn Doomsbot ở trạng thái {status or '?'}: cần đối soát.")
+
+
+def tgshop_order(data, reference):
+    order = data.get("data") if isinstance(data, dict) and data.get("ok") is True else None
+    order = order if isinstance(order, dict) and order.get("client_order_id") == reference else {}
+    code, status = order.get("order_code"), str(order.get("status") or "").lower()
+    if code and status in WAITING:
+        return "pending", str(code)
+    if code and status in DONE:
+        entries = [entry if isinstance(entry, dict) else {} for entry in order.get("items") or []]
+        # goods sent as a ZIP file cannot go out as text: no lines at all, so a person looks at the order
+        text = all(entry.get("kind") == "text" for entry in entries)
+        return "delivered", str(code), [line for entry in entries for line in lines(entry.get("content"))] if text else []
+    raise Unclear(f"Đơn TGShop ở trạng thái {status or '?'}: cần đối soát.")
+
+
 def error_code(data):
     if not isinstance(data, dict):
         return ""
@@ -371,7 +418,7 @@ def error_code(data):
     return str(error.get("code") if isinstance(error, dict) else error or "")
 
 
-def purchase(kind, key, sku, quantity, reference):
+def purchase(kind, key, sku, quantity, reference, cost):
     """Buy at the source. Returns delivered / pending / refused, or raises Unclear when the order may exist."""
     number = int(sku) if sku.isdigit() else sku
     if kind == "sson":
@@ -433,6 +480,24 @@ def purchase(kind, key, sku, quantity, reference):
         if status in {400, 401, 402, 403, 404, 409, 422} and error_code(data) and "IDEMPOTENCY" not in error_code(data):
             return "refused", f"HTTP {status} {error_code(data)}"
         return mailaobing_order(data) if status in {200, 201, 202} else unclear(status)
+    if kind == "doomsbot":
+        status, data = call(kind, key, "/purchase", {"product_id": sku, "quantity": quantity}, {"Idempotency-Key": reference})
+        # only the errors it documents, in its own shape: a bare 404 from a proxy says nothing about the order
+        if status in {400, 401, 402, 404, 409} and error_code(data) and "idempot" not in error_code(data).lower():
+            return "refused", f"HTTP {status} {error_code(data)}"
+        return doomsbot_order(data) if status in {200, 201, 202} else unclear(status)
+    if kind == "tgshop":
+        # It wants the price we expect to pay and refuses any other, so a retry reads the price again too.
+        price = next((product["price"] for product in fetch(kind, key)[1] if product["sku"] == sku), None)
+        if not price or price * quantity > cost:
+            return "refused", "price_changed"
+        status, data = call(kind, key, "/orders", {"client_order_id": reference, "product_id": number, "quantity": quantity,
+                                                   "expected_unit_price_vnd": int(price)})
+        if 400 <= status < 500 and error_code(data) in {"unauthorized", "forbidden", "api_disabled", "product_unavailable", "price_changed",
+                                                        "insufficient_balance", "out_of_stock", "limit_exceeded", "invalid_request",
+                                                        "request_too_large", "delivery_too_large", "purchase_rejected"}:
+            return "refused", error_code(data)
+        return tgshop_order(data, reference) if status in {200, 201} else unclear(status)
     raise ValueError(kind)
 
 
@@ -497,6 +562,14 @@ def lookup(kind, key, reference, code):
     if kind == "mailaobing":
         status, data = call(kind, key, "/orders/" + quote(code, safe=""))
         return mailaobing_order(data) if status == 200 else unclear(status)
+    if kind == "doomsbot":
+        status, data = call(kind, key, "/orders/" + quote(code, safe=""))
+        return doomsbot_order(data) if status == 200 else unclear(status)
+    if kind == "tgshop":
+        status, data = call(kind, key, "/orders?" + urlencode({"client_order_id": reference}))
+        if status == 404 and error_code(data) == "order_not_found":
+            return ("missing",)
+        return tgshop_order(data, reference) if status == 200 else unclear(status)
     raise ValueError(kind)
 
 
@@ -523,7 +596,7 @@ def fulfill(kind, key, order, rate, test=False):
     code, again, cost = order.get("provider_code"), order["attempts"] > 1, None
     try:
         if order["state"] == "supplier_pending":
-            found = purchase(kind, key, sku, quantity, reference) if kind == "sson" else lookup(kind, key, reference, code)
+            found = purchase(kind, key, sku, quantity, reference, order["cost"]) if kind == "sson" else lookup(kind, key, reference, code)
             return outcome(found, quantity)
         if not again:
             live = next((product for product in fetch(kind, key)[1] if product["sku"] == sku), None)
@@ -537,7 +610,7 @@ def fulfill(kind, key, order, rate, test=False):
                 return outcome(found, quantity)
         elif kind not in IDEMPOTENT:
             return Fulfillment("review")  # the bot stopped while buying: the first order may exist
-        found = purchase(kind, key, sku, quantity, reference)
+        found = purchase(kind, key, sku, quantity, reference, order["cost"])
         if found[0] == "refused" and again and kind not in FINDS_BY_REFERENCE:
             return Fulfillment("review")  # e.g. no balance left because the first, unanswered order took it
         return replace(outcome(found, quantity), cost=cost)

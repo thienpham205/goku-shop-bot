@@ -31,6 +31,14 @@ ANSWERS = {
                    {"currency": "USDT", "products": [{"id": "gmail_usa", "name": "USA Gmail", "available": 204, "min_quantity": 1,
                                                       "unit_price_units": 1485000, "unit_price": "1.485"},
                                                      {"id": "bulk", "name": "Bulk", "available": 9, "min_quantity": 10, "unit_price": "1"}]}),
+    "doomsbot": ({"success": True, "balance": 0, "currency": "USDT"},
+                 {"success": True, "products": [
+                     {"id": "d-1", "name": "Kling", "stock": 0, "unlimited": True, "in_stock": True, "price": 3.5},
+                     {"id": "d-2", "name": "Suno", "stock": 2, "unlimited": False, "in_stock": True, "price": 1},
+                     {"id": "d-3", "name": "Zoom", "stock": 0, "unlimited": True, "in_stock": False, "price": 1}]}),
+    "tgshop": ({"ok": True, "data": {"id": 11, "currency": "VND", "balance_vnd": 82302}},
+               {"ok": True, "data": {"items": [{"id": 3, "name": "ChatGPT Plus", "price_vnd": 179550, "retail_price_vnd": 189000, "stock": 11}],
+                                     "page": 1, "limit": 100, "total": 1}}),
 }
 EXPECTED = {
     "sson": (Decimal("12.5"), [("7", "ChatGPT Plus", 3, Decimal("4.2"))]),
@@ -42,6 +50,8 @@ EXPECTED = {
     "chipiti": (Decimal("500000"), [("GPT", "GPT Plus", None, Decimal("90000"))]),
     "silvex": (Decimal("3.3"), [("s1", "Claude Pro", None, Decimal("9"))]),  # unlimited is not sold out
     "mailaobing": (Decimal("4.364592"), [("gmail_usa", "USA Gmail", 204, Decimal("1.485"))]),  # sold in tens only: left out
+    "doomsbot": (Decimal("0"), [("d-1", "Kling", None, Decimal("3.5")), ("d-2", "Suno", 2, Decimal("1")), ("d-3", "Zoom", 0, Decimal("1"))]),
+    "tgshop": (Decimal("82302"), [("3", "ChatGPT Plus", 11, Decimal("179550"))]),  # our price, not the retail one
 }
 
 
@@ -70,6 +80,20 @@ class ProviderTests(TestCase):
         self.assertEqual(PROVIDERS["sson"].products(data)[0]["description"], "30 ngày")
         data = {"products": [{"id": "u", "name": "Ultra", "description": "Ultra X5 (1-month plan warranty, flat $45/account)."}]}
         self.assertEqual(PROVIDERS["mailaobing"].products(data)[0]["description"], "Ultra X5 (1-month plan warranty).")
+        for description, instructions, text in (("Plan: Pro- 30 days", "Plan: Pro\n- 30 days\n- 2FA", "Plan: Pro\n- 30 days\n- 2FA"),
+                                                ("New users", "Open the link", "New users\n\nOpen the link"),
+                                                ("Coupon.\nContact @admin", "", "Coupon."), (None, None, "")):
+            data = {"products": [{"id": "u", "name": "U", "description": description, "instructions": instructions}]}
+            self.assertEqual(PROVIDERS["doomsbot"].products(data)[0]["description"], text)
+        data = {"ok": True, "data": {"items": [{"id": 1, "name": "G", "description": "Dùng riêng", "terms": "[emoji:525120] Bảo hành 1 ngày"}]}}
+        self.assertEqual(PROVIDERS["tgshop"].products(data)[0]["description"], "Dùng riêng\n\nBảo hành 1 ngày")
+
+    def test_a_catalog_in_pages_is_read_to_the_end(self):
+        def pages(_kind, _key, path):
+            page = int(path.split("page=")[1].split("&")[0]) if "page=" in path else 0
+            return {"ok": True, "data": {"balance_vnd": 1, "items": [{"id": f"{page}-{i}", "name": "x"} for i in range(100 if page == 1 else 7)]}}
+        with patch("app.services.providers.read", pages):
+            self.assertEqual(len(fetch("tgshop", "key")[1]), 107)
 
     def test_a_source_that_answers_in_another_shape_is_an_error(self):
         with patch("app.services.providers.read", lambda *_: {"ok": True, "products": {"oops": 1}}):
@@ -107,6 +131,9 @@ DELIVERED = {
     "chipiti": ({"order": {"code": "C1", "status": "delivered", "requestId": "TMS1", "items": ["a|1"]}}, "a|1"),
     "silvex": ({"order": {"orderId": "S1", "status": "Completed", "delivered": [{"title": "x", "content": "a|1"}]}}, "a|1"),
     "mailaobing": ({"order_id": 12, "status": "completed", "accounts": ["a@gmail.com|pass|2fa"]}, "a@gmail.com|pass|2fa"),
+    "doomsbot": ({"success": True, "order_id": "D1", "codes": ["code-1"], "balance_remaining": 40.0, "product_name": "Kling"}, "code-1"),
+    "tgshop": ({"ok": True, "replayed": False, "data": {"id": 123, "order_code": "ORD1", "client_order_id": "TMS1", "status": "completed",
+                                                        "items": [{"position": 1, "kind": "text", "content": "a|1"}]}}, "a|1"),
 }
 
 
@@ -185,6 +212,44 @@ class BuyingTests(TestCase):
                 self.assertEqual(self.buy("mailaobing", [answer]).state, state)
         found = self.buy("mailaobing", gets=(200, DELIVERED["mailaobing"][0]), state="supplier_pending", provider_code="12")
         self.assertEqual((found.state, found.content, self.posts), ("fulfilled", "a@gmail.com|pass|2fa", []))
+
+    def test_doomsbot_answers(self):
+        def error(status, text):
+            return status, {"success": False, "error": text, "message": text}
+        for answer, state in ((error(402, "Insufficient balance"), "rejected"), (error(409, "Out of stock"), "rejected"),
+                              (error(404, "Product not found"), "rejected"), ((404, None), "sending"),
+                              # asked again later with the same key, which it promises not to charge twice
+                              (error(429, "Rate limit exceeded"), "sending"), (error(500, "Server error"), "sending"),
+                              ((200, {"success": True, "order_id": "D1", "codes": []}), "supplier_pending"),
+                              ((200, {"success": True, "order_id": "D1", "status": "refunded", "codes": ["x"]}), "sending"),
+                              ((200, {"success": True, "codes": ["x"]}), "sending")):
+            with self.subTest(answer):
+                self.assertEqual(self.buy("doomsbot", [answer]).state, state)
+        self.assertEqual(self.buy("doomsbot", [(200, DELIVERED["doomsbot"][0])], quantity=2).state, "review")  # one code for two units
+        for shape in (DELIVERED["doomsbot"][0], {"success": True, "order": {"id": "D1", "status": "completed", "codes": ["code-1"]}}):
+            found = self.buy("doomsbot", gets=(200, shape), state="supplier_pending", provider_code="D1")
+            self.assertEqual((found.state, found.content, self.posts), ("fulfilled", "code-1", []))
+
+    def test_tgshop_answers(self):
+        def error(status, code):
+            return status, {"ok": False, "error": {"code": code, "message": ""}}
+        done, again = DELIVERED["tgshop"][0], {"attempts": 2, "state": "sending"}
+        zipped = {"ok": True, "data": done["data"] | {"items": [{"position": 1, "kind": "zip", "filename": "a.zip", "download_path": "/x"}]}}
+        for answer, state in ((error(409, "insufficient_balance"), "rejected"), (error(409, "price_changed"), "rejected"),
+                              (error(409, "idempotency_conflict"), "sending"), (error(429, "rate_limited"), "sending"),
+                              (error(503, "temporarily_unavailable"), "sending"), ((200, zipped), "review"),
+                              ((200, {"ok": True, "data": done["data"] | {"client_order_id": "TMS2"}}), "sending")):  # not our order
+            with self.subTest(answer):
+                self.assertEqual(self.buy("tgshop", [answer]).state, state)
+        self.buy("tgshop", [(201, done)], quantity=2)
+        self.assertEqual(self.posts[0][0], {"client_order_id": "TMS1", "product_id": 3, "quantity": 2, "expected_unit_price_vnd": 179550})
+        # After a lost answer: the order found again is delivered, and only a missing one is bought, never above what the shop paid.
+        found = self.buy("tgshop", gets=(200, done), **again)
+        self.assertEqual((found.state, found.content, self.posts), ("fulfilled", "a|1", []))
+        missing = error(404, "order_not_found")
+        self.assertEqual((self.buy("tgshop", [(201, done)], gets=missing, **again).state, len(self.posts)), ("fulfilled", 1))
+        self.assertEqual((self.buy("tgshop", gets=missing, cost=179_549, **again).state, self.posts), ("rejected", []))
+        self.assertEqual(self.buy("tgshop", gets=(200, done), state="supplier_pending", provider_code="ORD1").state, "fulfilled")
 
     def test_a_source_that_now_costs_more_than_the_shop_pays_is_not_asked(self):
         self.assertEqual((self.buy("sson", cost=104_999).state, self.posts), ("rejected", []))  # 4.2 USDT is 105.000 đ
