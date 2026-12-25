@@ -2,6 +2,7 @@
 
 import json
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from secrets import choice, token_hex
 from time import time
@@ -169,6 +170,14 @@ class BankOrders:
                 UNIQUE(buyer, request_message)
             );
             CREATE INDEX IF NOT EXISTS wallet_withdrawals_buyer ON wallet_withdrawals(buyer, created);
+            CREATE TABLE IF NOT EXISTS api_orders (
+                buyer INTEGER NOT NULL,
+                currency TEXT NOT NULL,
+                reference TEXT NOT NULL,
+                request TEXT NOT NULL,
+                order_code TEXT NOT NULL UNIQUE REFERENCES bank_orders(code),
+                PRIMARY KEY(buyer, currency, reference)
+            );
         """ + WALLET_LEDGER)
         with self.transaction():
             ledger_sql = self.db.execute("SELECT sql FROM sqlite_master WHERE name='wallet_ledger'").fetchone()[0]
@@ -708,9 +717,23 @@ class BankOrders:
                             (buyer, checkout_message, reference, code))
 
     def create_wallet_order(self, buyer, product, price, checkout_message, *, inputs=None, quantity=None,
-                            supplier_balance=None):
+                            supplier_balance=None, api_request=None):
+        """api_request: the (reference, request) of a purchase through the partner API, which buys once per reference."""
         with self.transaction():
-            return self.add_wallet_order(buyer, product, price, checkout_message, inputs, quantity, supplier_balance)
+            if api_request and (known := self.api_order(buyer, *api_request)):
+                return known
+            status, order = self.add_wallet_order(buyer, product, price, checkout_message, inputs, quantity, supplier_balance)
+            if api_request and status == "created":
+                self.db.execute("INSERT INTO api_orders(buyer,currency,reference,request,order_code) VALUES (?,?,?,?,?)",
+                                (buyer, self.currency, *api_request, order["code"]))
+            return status, order
+
+    def api_order(self, buyer, reference, request):
+        """("existing", order) for a reference this customer already bought with, ("conflict", order) when it was for
+        something else, else None."""
+        row = self.db.execute("SELECT * FROM api_orders WHERE buyer=? AND currency=? AND reference=?",
+                              (buyer, self.currency, reference)).fetchone()
+        return row and ("existing" if row["request"] == request else "conflict", self.get(row["order_code"], buyer))
 
     def create_slot_orders(self, buyer, product, price, checkout_message, emails, supplier_balance=None):
         """One order per email at `price` each, all of them or none. Returns (status, orders)."""
@@ -732,6 +755,11 @@ class BankOrders:
     def add_wallet_order(self, buyer, product, price, checkout_message, inputs, quantity, supplier_balance):
         """create_wallet_order inside the caller's transaction."""
         now = int(time())
+        if product.product_id.startswith(OWN_PREFIX) and product.available is not None:
+            # counted anew: the web sells through the partner API while the bot delivers other orders
+            product = replace(product, available=self.db.execute("""
+                SELECT count(*) FROM inventory AS i LEFT JOIN orders AS o ON o.item_id=i.id WHERE i.sku=? AND o.id IS NULL
+            """, (product.product_id.removeprefix(OWN_PREFIX),)).fetchone()[0])
         cost = source_cost(product, quantity=quantity)
         params = purchase_parameters(product, inputs or {}, quantity=quantity)
         reference = source_ref(product.product_id)
@@ -739,6 +767,8 @@ class BankOrders:
         if existing:
             return ("existing", existing)
         offer = self.offer(product.product_id, buyer)
+        if product.stock < (quantity or 1):
+            return ("stock", None)
         if params is None or cost is None or price != self.price(product, quantity, buyer):
             return ("price", None)
         if extra := self.bonus(product, quantity, offer):

@@ -88,6 +88,7 @@ def main():
             {"command": "vi", "description": "Xem số dư ví"},
             {"command": "nap", "description": "Nạp tiền"},
             {"command": "warranty", "description": "Bảo hành"},
+            {"command": "api", "description": "API mua hàng"},
             {"command": "lang", "description": "Ngôn ngữ / Language"},
         ])
         DATA.mkdir(exist_ok=True)

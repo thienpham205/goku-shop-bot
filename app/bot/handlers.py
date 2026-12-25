@@ -1654,7 +1654,26 @@ class ShopBot:
             reward = vnd(amount) if amount else t("referral_share", percent=percent)
             text += "\n\n" + t("referral_link", reward=reward, link=f"https://t.me/{self.username}?start=ref{chat}",
                                 invited=invited, earned=vnd(earned))
-        self.show(chat, text, [[button(t("orders"), "orders")], [button(t("menu"), "home")]], message_id, parse_mode="HTML")
+        rows = [[button(t("orders"), "orders")], [button(t("menu"), "home")]]
+        if self.api_origin():
+            rows.insert(1, [button(t("api"), "api")])
+        self.show(chat, text, rows, message_id, parse_mode="HTML")
+
+    def api_origin(self):
+        """The web address of the partner API; "" for a bot without one."""
+        return self.market.web_origin() if self.market and self.bank_orders else ""
+
+    def api_access(self, chat, message_id=None, renew=False):
+        """The customer's own partner API key, for its wallet of this bot, and where to use it."""
+        language = self.store.language(chat)
+        t, origin = translator(language), self.api_origin()
+        key = origin and self.store.api_key(chat, self.settings.market_account, renew, self.bank_orders.currency)
+        if not key:
+            self.send(chat, t("api_unavailable"))
+            return
+        self.show(chat, t("api_text", secret=escape(key), url=f"{origin}/api/partner"), [
+            [{"text": t("api_docs"), "url": f"{origin}/api-docs?lang={language}"}], [button(t("api_renew"), "apinew")],
+            [button(t("menu"), "home")]], message_id, parse_mode="HTML")
 
     def warranty(self, chat):
         t = translator(self.store.language(chat))
@@ -2005,6 +2024,12 @@ class ShopBot:
             self.invoice(chat, value)
         elif action == "profile":
             self.profile(chat, query["from"], message_id)
+        elif action == "api":
+            self.api_access(chat, message_id)
+        elif action == "apinew" and value == "yes":
+            self.api_access(chat, message_id, renew=True)
+        elif action == "apinew":
+            self.show(chat, t("api_renew_ask"), [[button(t("api_renew_yes"), "apinew:yes")], [button(t("back"), "api")]], message_id)
         elif action == "orders":
             self.purchases(chat, "")
         elif action == "xls" and self.bank_orders:
@@ -2198,6 +2223,8 @@ class ShopBot:
                               "warranty_cancelled" if cancelled_warranty else "topup_cancelled"))
         elif command == "/warranty":
             self.warranty(chat)
+        elif command == "/api":
+            self.api_access(chat)
         elif command == "/id":
             t = translator(self.store.language(chat))
             self.send(chat, f"{t('your_id')}\n{chat}")

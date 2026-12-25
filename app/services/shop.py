@@ -12,6 +12,7 @@ RESTOCK_WAIT = 30 * 60  # the admin's source restocks by itself all day: each of
 
 # Kinds sold without inventory: the shop hands each paid order over by hand.
 HANDMADE = ("slot", "manual")
+KEY_COLUMNS = {"vnd": "api_key", "usdt": "api_key_usdt"}  # bot_customers: a customer's partner API key per wallet
 VN_BOT, GLOBAL_BOT = 1, 2  # bot_customers.bots flags and broadcasts.bot: the shop's VN bot and its Global bot
 
 
@@ -126,12 +127,14 @@ class ShopStore:
                 self.db.execute("ALTER TABLE inventory ADD COLUMN created INTEGER")  # when the account was added; NULL before
             customer_columns = {column["name"] for column in self.db.execute("PRAGMA table_info(bot_customers)")}
             # seen: when the customer last wrote to the bot; promo: whether the shop's promotions lower its prices;
-            # api_key: the key the customer buys with through the shop's partner API
+            # api_key: the key the customer buys with through the shop's partner API; api_key_usdt: the one for the
+            # USDT wallet of the shop's Global bot
             for column, definition in (("ctv", "INTEGER NOT NULL DEFAULT 0"), ("referrer", "INTEGER"), ("referred", "INTEGER"),
-                                       ("seen", "INTEGER"), ("promo", "INTEGER NOT NULL DEFAULT 1"), ("api_key", "TEXT")):
+                                       ("seen", "INTEGER"), ("promo", "INTEGER NOT NULL DEFAULT 1"), ("api_key", "TEXT"), ("api_key_usdt", "TEXT")):
                 if column not in customer_columns:
                     self.db.execute(f"ALTER TABLE bot_customers ADD COLUMN {column} {definition}")
-            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS bot_customers_api_key ON bot_customers (api_key) WHERE api_key IS NOT NULL")
+            for column in KEY_COLUMNS.values():
+                self.db.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS bot_customers_{column} ON bot_customers ({column}) WHERE {column} IS NOT NULL")
             if "bots" not in customer_columns:
                 # bots: which of the shop's bots the customer chats with, VN_BOT | GLOBAL_BOT. Before it was kept, a
                 # customer with USDT activity used the Global bot, and one with VND activity or none the VN bot.
@@ -247,20 +250,26 @@ class ShopStore:
         with self.db:
             return self.db.execute("UPDATE bot_customers SET promo=? WHERE user_id=?", (int(promo), user_id)).rowcount == 1
 
-    def api_key(self, user_id, prefix, renew=False):
-        """The customer's partner API key, made on first use or anew (renew); None for an unknown customer."""
-        with self.db:
-            row = self.db.execute("SELECT api_key FROM bot_customers WHERE user_id=?", (user_id,)).fetchone()
+    def api_key(self, user_id, prefix, renew=False, currency="vnd"):
+        """The customer's partner API key for its wallet in this currency, made on first use or anew (renew); None for
+        an unknown customer."""
+        column = KEY_COLUMNS[currency]
+        with self.transaction():
+            row = self.db.execute(f"SELECT {column} FROM bot_customers WHERE user_id=?", (user_id,)).fetchone()
             if row is None:
                 return None
             if row[0] and not renew:
                 return row[0]
             key = f"{prefix}.{token_urlsafe(24)}"
-            self.db.execute("UPDATE bot_customers SET api_key=? WHERE user_id=?", (key, user_id))
+            self.db.execute(f"UPDATE bot_customers SET {column}=? WHERE user_id=?", (key, user_id))
             return key
 
     def customer_by_key(self, key):
-        return self.db.execute("SELECT * FROM bot_customers WHERE api_key=?", (key,)).fetchone() if key else None
+        """The customer a partner API key belongs to and the currency of the wallet it buys with, or None."""
+        for currency, column in KEY_COLUMNS.items():
+            if key and (row := self.db.execute(f"SELECT * FROM bot_customers WHERE {column}=?", (key,)).fetchone()):
+                return row, currency
+        return None
 
     def stock_added(self, own, market, slow=()):
         """{product id: accounts added since the last call}, from the {product id: stock} of the shop's own products and

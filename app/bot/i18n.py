@@ -295,6 +295,19 @@ MESSAGES = {
     "profile_title": ("Hồ sơ khách hàng", "Customer profile"),
     "profile_name": ("Tên: {name}", "Name: {name}"),
     "profile_spent": ("Tổng đã giao dịch: {amount}", "Total spent: {amount}"),
+    "api": ("🔑 API mua hàng", "🔑 Purchase API"),
+    "api_text": ("🔑 <b>API mua hàng</b>\n\nKết nối web hoặc bot của bạn để tự động mua hàng tại shop, giá và số dư ví như trong bot này.\n\n"
+                 "API key:\n<code>{secret}</code>\n\nĐịa chỉ API:\n<code>{url}</code>\n\n"
+                 "⚠️ Ai có key này đều tiêu được tiền trong ví của bạn. Nếu lộ key, bấm Đổi key.",
+                 "🔑 <b>Purchase API</b>\n\nConnect your site or bot to buy from this shop automatically, with the same prices and wallet as in this bot.\n\n"
+                 "API key:\n<code>{secret}</code>\n\nAPI address:\n<code>{url}</code>\n\n"
+                 "⚠️ Anyone who has this key can spend your wallet balance. If it leaks, tap Change key."),
+    "api_docs": ("📖 Hướng dẫn", "📖 Documentation"),
+    "api_renew": ("🔄 Đổi key", "🔄 Change key"),
+    "api_renew_ask": ("🔄 Đổi API key? Key cũ ngừng hoạt động ngay, web hoặc bot của bạn phải dùng key mới.",
+                      "🔄 Change the API key? The old key stops working right away and your site or bot must use the new one."),
+    "api_renew_yes": ("✅ Đổi key ngay", "✅ Change it now"),
+    "api_unavailable": ("API mua hàng chưa sẵn sàng tại shop này.", "The purchase API is not available at this shop yet."),
     "contact_support": ("Gửi mã đơn và mô tả vấn đề cho @{user}.", "Send your order number and a description of the issue to @{user}."),
     "warranty_help": ("Mở /orders để xem mã đơn và thông tin giao hàng.",
                       "Use /orders to find your order number and delivery details."),
@@ -345,9 +358,9 @@ MESSAGES = {
     "your_id": ("Telegram ID của bạn", "Your Telegram ID"),
     "admin_only": ("Lệnh này dành cho quản trị viên.", "This command is available to shop administrators."),
     "help": ("/shop — Xem danh mục\n/search — Tìm sản phẩm\n/orders — Xem đơn và lấy lại mã đã mua\n"
-             "/vi — Xem số dư ví\n/nap — Nạp tiền\n/warranty — Bảo hành\n/lang — Đổi ngôn ngữ",
+             "/vi — Xem số dư ví\n/nap — Nạp tiền\n/warranty — Bảo hành\n/api — API mua hàng\n/lang — Đổi ngôn ngữ",
              "/shop — Browse the catalog\n/search — Search products\n/orders — View orders and retrieve codes\n"
-             "/vi — Check your wallet balance\n/nap — Add money\n/warranty — Warranty\n/lang — Change language"),
+             "/vi — Check your wallet balance\n/nap — Add money\n/warranty — Warranty\n/api — Purchase API\n/lang — Change language"),
 }
 
 EN_ORDER_STATES = {

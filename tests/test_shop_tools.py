@@ -1,4 +1,6 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from io import BytesIO
 from dataclasses import replace
 from decimal import Decimal
@@ -14,6 +16,7 @@ from zipfile import ZipFile
 from app.bot.handlers import TelegramError, can_use_button_logos, message_parts
 from app.config import Settings, join_place, read_config
 from app.services.market import MONTH, Market, term_months
+from app.services.payments.sepay_orders import BankOrders
 from app.services.shop import GLOBAL_BOT, ShopStore
 from app.services.supplier import MARKET_PREFIX, OWN_PREFIX, Fulfillment, SupplierCatalog, SupplierProduct, source_ref
 from tests import test_wallet
@@ -1168,6 +1171,62 @@ class ShopToolsTests(TestCase):
         self.click("wm:report")
         self.message("2. b2222|<pw>")  # an account copied with its number from the order's details
         self.assertIn("Đã tìm thấy 1 tài khoản: b2222", self.said())
+
+    def test_a_customer_takes_and_changes_its_own_api_key(self):
+        self.store.remember_customer({"id": 200, "first_name": "An"})
+        self.message("/api")
+        self.assertIn("chưa sẵn sàng", self.api.sent("sendMessage")[-1]["text"])  # a bot without a web address
+        market = Market(Path(self.directory.name) / "market.sqlite3")
+        self.addCleanup(market.close)
+        self.bot.market, self.bot.settings = market, replace(self.bot.settings, market_account="me")
+        self.click("profile")
+        self.assertNotIn("'api'", str(self.api.sent("editMessageText")[-1]))
+        market.set_web_origin("https://shop.example")
+        self.click("profile")
+        self.assertIn("'api'", str(self.api.sent("editMessageText")[-1]))
+        self.message("/api")
+        shown, key = self.api.sent("sendMessage")[-1], self.store.api_key(200, "me")
+        self.assertTrue(key.startswith("me."))
+        self.assertIn(f"<code>{key}</code>", shown["text"])
+        self.assertIn("https://shop.example/api/partner", shown["text"])
+        self.assertIn("https://shop.example/api-docs?lang=vi", str(shown["reply_markup"]))
+        self.click("apinew")  # asks first
+        self.assertEqual(self.store.api_key(200, "me"), key)
+        self.click("apinew:yes")
+        renewed = self.store.api_key(200, "me")
+        self.assertNotEqual(renewed, key)
+        self.assertIn(renewed, self.api.sent("editMessageText")[-1]["text"])
+        self.assertIsNone(self.store.customer_by_key(key))
+        dollars = self.store.api_key(200, "me", currency="usdt")  # the Global bot's customers have a key of their own
+        self.assertEqual([(row["user_id"], currency) for row, currency in map(self.store.customer_by_key, (renewed, dollars))],
+                         [(200, "vnd"), (200, "usdt")])
+
+    def test_an_api_reference_buys_once_even_when_sent_at_the_same_time(self):
+        self.fund(200_000)
+        ask = lambda request: self.orders.create_wallet_order(200, self.product, 40_000, None, supplier_balance=1_000_000, api_request=("r1", request))
+        status, order = ask("a")
+        self.assertEqual(status, "created")
+        self.assertEqual([(status, row["code"]) for status, row in (ask("a"), ask("b"))], [("existing", order["code"]), ("conflict", order["code"])])
+        path = self.path
+
+        def program(_):
+            with closing(ShopStore(path)) as store:
+                return BankOrders(store).create_wallet_order(200, self.product, 40_000, None, supplier_balance=1_000_000, api_request=("r2", "a"))[0]
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            self.assertEqual(sorted(executor.map(program, range(4))), ["created", "existing", "existing", "existing"])
+        self.assertEqual(self.orders.balance(200), 120_000)
+
+    def test_a_purchase_counts_the_stock_as_it_is_not_as_it_was_listed(self):
+        self.fund(200_000)
+        self.store.upsert_product("own", "Của shop", 40_000)
+        self.store.add_stock("own", ["a|1", "b|2"])
+        listed = SupplierProduct(OWN_PREFIX + "own", "Của shop", "account", "40000", "VND", 2, "")
+        buy = lambda count: self.orders.create_wallet_order(200, listed, 40_000 * count, None, quantity=count)[0]
+        self.assertEqual(buy(2), "created")
+        self.assertTrue(self.orders.deliver_stock(self.orders.next_job()))  # delivered after the other program read the list
+        self.assertEqual(buy(1), "stock")
+        self.assertEqual(self.orders.balance(200), 120_000)
 
     def test_profile_shows_the_name_and_the_money_spent(self):
         self.deliver("a1111|pw")

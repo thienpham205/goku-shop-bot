@@ -256,6 +256,16 @@ class Market:
             self.db.executemany("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
                                 (("source_key", key), ("source_seller", seller)))
 
+    def web_origin(self):
+        """The address customers reach the web admin and its partner API at, or "" before the web saved it."""
+        row = self.db.execute("SELECT value FROM settings WHERE key='web_origin'").fetchone()
+        return row[0] if row else ""
+
+    def set_web_origin(self, origin):
+        with self.transaction():
+            self.db.execute("INSERT INTO settings (key, value) VALUES ('web_origin', ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                            (origin,))
+
     def provider_key(self, kind):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", ("provider_key:" + kind,)).fetchone()
         return row[0] if row else ""
