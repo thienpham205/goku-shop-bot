@@ -14,6 +14,7 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from app.bot.handlers import TelegramError, can_use_button_logos, message_parts
+from app.bot.navigation import BRANDS
 from app.config import Settings, join_place, read_config
 from app.services.market import MONTH, Market, term_months
 from app.services.payments.sepay_orders import BankOrders
@@ -1336,6 +1337,31 @@ class ShopToolsTests(TestCase):
         self.assertIn("Gói GPT", str(self.api.calls[-1]))
         self.orders.save_offer(self.product.product_id, 40_000, 2, featured=False)
         self.assertEqual(self.orders.featured(), [])
+
+    def test_featured_products_stay_at_the_bottom_of_every_menu_page(self):
+        brands = list(BRANDS)[:100]
+        goods = [SupplierProduct(f"p{index}", f"Gói {index}", "account", "40000", "VND", 3, "") for index in range(len(brands))]
+        self.bot.sync = SimpleNamespace(catalog=SimpleNamespace(load=lambda: (1, goods)))
+        self.store.save_settings({"folder_assign": json.dumps({product.product_id: brand for product, brand in zip(goods, brands)})})
+        for picks, pinned in ((4, 4), (30, 21)):  # past 20, the rest is one button away
+            for product in goods[:picks]:
+                self.orders.save_offer(product.product_id, 40_000, None, featured=True)
+            seen, page, more = [], 0, True
+            while more:
+                self.bot.source_catalog(200, page=page)
+                rows = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+                self.assertLessEqual(sum(map(len, rows)), 100)
+                calls = [[each["callback_data"] for each in row] for row in rows]
+                turn = next(index for index, row in enumerate(calls) if row[0].startswith("source:"))
+                self.assertEqual([row[0] for row in calls[turn - pinned:turn]][:20],
+                                 [f"si:{source_ref(pick)}:source" for pick in self.orders.featured()[:20]])
+                seen += [each for row in calls[:turn - pinned] for each in row]
+                page += 1
+                more = f"source:{page}" in calls[turn]
+            self.assertEqual((len(seen), len(set(seen))), (100, 100))
+            self.assertGreater(page, 1)
+        self.click("sl:f:0:0:all")
+        self.assertIn("Trang 1/2", str(self.api.sent("editMessageText")[-1]))
 
 
 class CatalogEventTests(TestCase):

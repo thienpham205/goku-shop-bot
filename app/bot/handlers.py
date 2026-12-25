@@ -64,6 +64,7 @@ EMAIL_CHANGE = "Đổi email slot: "  # how the shop reads such a request, and h
 CATALOG_PAGE = 20  # products on one page of a list
 CATALOG_BUTTON_LIMIT = 100  # Telegram's limit for one message
 CATALOG_MENU_ROWS = 23  # rows of up to MAX_FOLDER_ROW folders, under that limit with the buttons below them
+CATALOG_PINS = 20  # featured products repeated on every page of the menu
 CATALOG_FRESH_SECONDS = 60
 ADMIN_HELP = (
     "/sepay — Đối soát tiền vào SePay\n"
@@ -499,15 +500,16 @@ class ShopBot:
         icon = self.menu_icons.get(key)
         return f'<tg-emoji emoji-id="{icon}">{fallback}</tg-emoji>' if icon else fallback
 
-    def paged(self, t, rows, footer, page, size, link):
-        """One page of a long list, with the buttons to the pages next to it; link(page) is a page's callback data."""
+    def paged(self, t, rows, footer, page, size, link, pinned=()):
+        """One page of a long list, the rows pinned under every page, and the buttons to the pages next to it;
+        link(page) is a page's callback data."""
         last = max(0, (len(rows) - 1) // size)
         page = min(page, last)
         turn = [button(t("page_previous"), link(page - 1))] if page else []
         turn.append(button(t("page_number", page=page + 1, total=last + 1), link(page)))
         if page < last:
             turn.append(button(t("page_next"), link(page + 1)))
-        return rows[page * size:(page + 1) * size] + ([turn] if last else []) + footer
+        return rows[page * size:(page + 1) * size] + [*pinned] + ([turn] if last else []) + footer
 
     def refresh_source_listing(self, chat, message_id, listing):
         if self.sync is None:
@@ -661,15 +663,20 @@ class ShopBot:
             footer.append([button(t("local_stock"), "shop:0")])
         footer.append([self.refresh_button(t, f"sourcerefresh:{page}")])
         footer.append([button(t("menu"), "home")])
-        # Featured products sit under the brands, one button each.
+        # Featured products sit under the brands, one button each, on every page.
         featured = self.featured_stock(stock)
         offers = self.bank_orders.offers() if featured else {}
-        rows += [[self.product_button(chat, item, count, offers.get(item.product_id), f"si:{source_ref(item.product_id)}:source")]
-                 for item, count in featured]
+        pinned = [[self.product_button(chat, item, count, offers.get(item.product_id), f"si:{source_ref(item.product_id)}:source")]
+                  for item, count in featured]
         text = t("catalog_empty" if fetched is None else "choose_product")
         # The shop designed this menu as one screen, so it turns into pages only when Telegram could not show it whole.
-        size = max(1, len(rows)) if sum(map(len, rows + footer)) <= CATALOG_BUTTON_LIMIT else CATALOG_MENU_ROWS
-        rows = self.paged(t, rows, footer, page, size, lambda number: f"source:{number}")
+        size = max(1, len(rows))
+        if sum(map(len, rows + pinned + footer)) > CATALOG_BUTTON_LIMIT:
+            if len(pinned) > CATALOG_PINS:
+                pinned = pinned[:CATALOG_PINS] + [[button(t("featured"), "sl:f:0:0:all")]]
+            room = CATALOG_BUTTON_LIMIT - sum(map(len, pinned + footer)) - 3  # the buttons that turn the page
+            size = room // max(map(len, rows))
+        rows = self.paged(t, rows, footer, page, size, lambda number: f"source:{number}", pinned)
         self.show(chat, text, rows, message_id, parse_mode="HTML")
 
     def featured_stock(self, stock):
