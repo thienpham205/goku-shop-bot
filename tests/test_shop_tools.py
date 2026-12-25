@@ -285,6 +285,41 @@ class ShopToolsTests(TestCase):
         market.configure_provider("sson", "", "admin")
         self.assertEqual(market.supply(listing)[1], 0)  # no key: nothing to sell there
 
+    def test_the_admins_percentage_follows_the_source_price(self):
+        market = Market(Path(self.directory.name) / "market.sqlite3")
+        self.addCleanup(market.close)
+        goods = lambda price, *skus: [SupplierProduct(sku, sku, "account", str(price), "VND", 5, "") for sku in skus]
+        market.configure_source("admin-key", "admin")
+        market.configure_provider("chipiti", "chipiti-key", "admin")
+
+        def sync(price, *skus):
+            with patch("app.services.market.fetch_products", return_value=goods(price, *skus)):
+                market.sync_source()
+            with patch("app.services.market.fetch_provider", return_value=(Decimal(9), [
+                    {"sku": "9", "name": "other", "stock": 3, "price": Decimal(price)}])):
+                market.sync_provider("chipiti")
+            return {row["sku"]: row["price"] for row in market.listings()}
+
+        self.assertEqual(sync(40_000, "a", "b", "c", "d"), dict.fromkeys(("a", "b", "c", "d", "chipiti:9"), 40_000))
+        ids = {row["sku"]: row["id"] for row in market.listings()}
+        for listing_id in ids.values():
+            market.resell(listing_id, "me", "ExampleBot")
+        market.set_source_markup(None, 1_000)
+        self.assertEqual(market.set_source_price(ids["b"], None, 1_250), 45_000)
+        self.assertEqual(market.set_source_price(ids["c"], 43_000), 43_000)
+        self.assertEqual(market.set_source_price(ids["d"], None, 0), 40_000)  # its own 0 %, not its source's 10 %
+        self.assertEqual({row["sku"]: row["price"] for row in market.listings()},
+                         {"a": 44_000, "b": 45_000, "c": 43_000, "d": 40_000, "chipiti:9": 40_000})  # one source, not the others
+        # The source raises its price: each percentage follows at once, a fixed price only stays above it; new goods get it too.
+        risen = {"a": 55_002, "b": 56_252, "c": 50_001, "d": 50_001, "chipiti:9": 50_001}
+        self.assertEqual(sync(50_001, "a", "b", "c", "d", "new"), risen | {"new": 55_002})
+        self.assertEqual({row["sku"]: product.amount for product, row in market.products("me")}, {k: str(v) for k, v in risen.items()})
+        self.assertEqual(market.set_source_price(ids["b"], None), 55_002)  # back to its source's percentage
+        market.set_source_markup("chipiti", 2_000)
+        self.assertEqual(market.listing(ids["chipiti:9"])["price"], 60_002)
+        market.set_source_markup(None, 0)
+        self.assertEqual(market.listing(ids["a"])["price"], 50_001)
+
     def test_admin_source_goods_are_market_goods_bought_with_the_admin_key(self):
         market = Market(Path(self.directory.name) / "market.sqlite3")
         self.addCleanup(market.close)

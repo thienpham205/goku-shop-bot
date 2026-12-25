@@ -49,9 +49,14 @@ def unit_price(product):
     return int(amount) if 0 < amount <= 2**62 and amount == amount.to_integral_value() else None
 
 
-def market_price(listing, source_price):
-    """What a source product costs on the market: the admin's price, but never under the source price."""
-    return max(listing["own_price"] or 0, source_price)
+def market_price(listing, source_price, markup):
+    """What a source product costs on the market: the admin's fixed price for it, never under the source price, else the
+    source price plus a percentage: its own, or its source's (markup). In hundredths of a percent; rounded up to 1 đ."""
+    if listing and listing["own_price"]:
+        return max(listing["own_price"], source_price)
+    if listing and listing["own_markup"] is not None:
+        markup = listing["own_markup"]
+    return -(-source_price * (10_000 + markup) // 10_000)
 
 
 class Market:
@@ -190,11 +195,11 @@ class Market:
                 except sqlite3.OperationalError as error:
                     if "duplicate column" not in str(error):
                         raise
-        # The admin's own market price for a source product (NULL sells it at the source price), and whether the admin
+        # The admin's own market price or percentage for a source product (both NULL: its source's percentage), and whether the admin
         # took it out of sight: off the market and out of every reseller's bot, which keep their settings for it.
         # seller_guide: the guide when last listed, to tell an edit by (NULL: not known, as for source goods).
         listing_columns = {row[1] for row in self.db.execute("PRAGMA table_info(listings)")}
-        for column in ("own_price INTEGER", "hidden INTEGER NOT NULL DEFAULT 0", "seller_guide TEXT"):
+        for column in ("own_price INTEGER", "own_markup INTEGER", "hidden INTEGER NOT NULL DEFAULT 0", "seller_guide TEXT"):
             if column.split()[0] not in listing_columns:
                 try:
                     self.db.execute(f"ALTER TABLE listings ADD COLUMN {column}")
@@ -344,6 +349,7 @@ class Market:
             return None
         products = fetch_products(settings["key"])
         self.source.save(products)
+        self.source_cache = (None, {})  # two reads can land in the same second
         self.list_source(products)
         with self.db:
             self.db.execute("INSERT INTO settings (key, value) VALUES ('source_synced', ?) ON CONFLICT (key) DO UPDATE "
@@ -352,36 +358,45 @@ class Market:
 
     def list_source(self, products):
         """Put source products on the market as the admin's, writing only what changed."""
-        settings = self.source_settings()
+        settings, markups = self.source_settings(), self.markups()
         listed = {row["sku"]: row for row in self.db.execute("SELECT * FROM listings WHERE database=?", (SOURCE,))}
         for product in products:
             price, old = unit_price(product), listed.get(product.product_id)
-            if price is not None and old:
-                price = market_price(old, price)
+            if price is not None:
+                price = market_price(old, price, markups.get(provider_kind(product.product_id), 0))
             if price is None or (old and (old["seller"], old["name"], old["description"], old["price"])
                                  == (settings["seller"], product.name, product.description, price)):
                 continue
             self.put(settings["seller"], "", SOURCE, {"sku": product.product_id, "name": product.name,
                                                       "description": product.description, "category": None}, price, price)
 
-    def set_source_price(self, listing_id, price):
-        """The admin's market price for a source product (None: the source price). Resellers pay it, the admin keeps
-        what it adds over the source price; it never sells under the source price. Returns the market price."""
+    def markups(self):
+        """The admin's percentage over the source price by source kind (None: the main source), in hundredths of a percent."""
+        return {key.partition(":")[2] or None: int(value)
+                for key, value in self.db.execute("SELECT key, value FROM settings WHERE key LIKE 'markup:%'")}
+
+    def set_source_markup(self, kind, markup):
+        """Sell every product of a source at its price there plus a percentage, now and at each sync; products with a
+        price or percentage of their own keep it."""
+        with self.db:
+            self.db.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                            ("markup:" + (kind or ""), str(markup)))
+        self.list_source([product for sku, product in self.source_products().items() if provider_kind(sku) == kind])
+
+    def set_source_price(self, listing_id, price, markup=None):
+        """The admin's fixed market price for a source product, or its own percentage over the source price (both None: its
+        source's percentage). Resellers pay it, the admin keeps what it adds over the source price; it never sells under
+        the source price. Returns the market price."""
         listing = self.listing(listing_id)
         if listing is None or listing["database"] != SOURCE:
             return None
         with self.db:
-            self.db.execute("UPDATE listings SET own_price=? WHERE id=?", (price, listing_id))
+            self.db.execute("UPDATE listings SET own_price=?, own_markup=? WHERE id=?", (price, markup, listing_id))
         item = self.source_products().get(listing["sku"])
-        unit = unit_price(item) if item else None
-        if unit is None:
+        if item is None or unit_price(item) is None:
             return price or listing["price"]
-        listing = self.listing(listing_id)
-        sold = market_price(listing, unit)
-        self.put(listing["seller"], listing["bot"], SOURCE, {"sku": listing["sku"], "name": listing["name"],
-                                                            "description": listing["description"], "category": listing["category"]},
-                 sold, sold)
-        return sold
+        self.list_source([item])
+        return self.listing(listing_id)["price"]
 
     def hide_source(self, listing_id, hidden):
         """Take a source product off the market and out of every reseller's bot, or bring it back. Paid orders still go
@@ -820,7 +835,7 @@ class Market:
         found = self.provider_products()
         if self.source_settings()["key"]:  # without the admin's key the bot cannot buy at the main source
             found = ({product.product_id: product for product in source} | found) if source is not None else self.source_products()
-        result = []
+        result, markups = [], self.markups()
         for listing in self.resold(reseller):
             product_id = MARKET_PREFIX + str(listing["id"])
             item = found.get(listing["sku"]) if listing["database"] == SOURCE else None
@@ -832,7 +847,8 @@ class Market:
                 product = SupplierProduct(product_id, listing["name"], "slot" if kind == "slot" else "account", str(listing["price"]), "VND",
                                           None if stock == inf else stock, listing["description"])
             elif item and (price := unit_price(item)):
-                price = market_price(listing, price)  # the reseller's cost: the admin's price, never under the source's
+                # the reseller's cost: the admin's price, never under the source's
+                price = market_price(listing, price, markups.get(provider_kind(listing["sku"]), 0))
                 product = replace(item, product_id=product_id, name=listing["own_name"] or item.name,
                                   description=listing["own_description"] or item.description, amount=str(price))
                 listing |= {"price": price, "min_price": price}
