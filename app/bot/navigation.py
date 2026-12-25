@@ -11,7 +11,7 @@ def search_text(value):
 
 BRAND_NAMES = {
     "ChatGPT": r"chat ?gpt|gpt (?:go|plus|pro|business|trial)",
-    "Gemini": r"gemini|google (?:ai|ultra)|veo ?[34]",
+    "Gemini": r"gemini|google (?:ai|ultra|flow)|veo ?[34]|slot ultra(?!.*antigravity)|ultra (?:x20|20x)",
     "Antigravity": r"antigravity",
     "Canva": r"canva",
     "CapCut": r"cap ?cut",
@@ -33,11 +33,12 @@ BRAND_NAMES = {
     "DeepSeek": r"deep ?seek",
     "Discord": r"discord",
     "Dreamina": r"dreamina",
-    "Duolingo": r"duolingo",
-    "ElevenLabs": r"eleven?s? ?labs?|elevenereadr",
+    "Duolingo": r"duolingo|doulingo",
+    "ElevenLabs": r"eleven?s? ?labs?|elevenereadr|eleven ?reader",
     "Elser AI": r"elser",
     "ExpressVPN": r"express ?vpn",
-    "Facebook": r"facebook",
+    # Sellers list Facebook accounts and Business Managers without naming Facebook.
+    "Facebook": r"facebook|fan ?page|bm[0-9]+|clone (?:ngoai|new|reg)|(?:acc|clone) ngoai|(?<!twitter )ngoai co",
     "Figma": r"figma",
     "Flora AI": r"flora ai",
     "FPT Play": r"fpt ?play",
@@ -101,6 +102,26 @@ BRAND_NAMES = {
     "Xingtu": r"xing ?tu",
     "Youku": r"youku",
     "Zoom": r"zoom",
+    "Airtable": r"airtable",
+    "Bybit": r"bybit",
+    "Framer": r"framer",
+    "Granola": r"granola",
+    "HBO Max": r"hbo(?: max)?",
+    "iLovePDF": r"i ?love ?pdf",
+    "Instagram": r"i?nstagram",
+    "IPVanish": r"ip ?vanish",
+    "Jam": r"jam (?:team|pro)",
+    "Linear": r"linear",
+    "Mobbin": r"mobbin",
+    "n8n": r"n8n",
+    "OnlyFans": r"only ?fans?",
+    "PayPal": r"pay ?pal",
+    "Prime Video": r"prime (?:video|vedio)",
+    "Railway": r"rail?way",
+    "Replit": r"replit",
+    "Steam": r"steam",
+    "Udemy": r"udemy",
+    "Unity": r"unity",
 }
 
 BRANDS = {search_text(label).replace(" ", "_"): label for label in BRAND_NAMES}
@@ -126,6 +147,10 @@ BRAND_MARKERS = {
     "suno": "🎵", "surfshark": "🌊", "telegram": "✈️", "tiktok": "🎵", "tv360": "📺", "vidiq": "📈", "vieon": "📺",
     "voice_ai": "🔊", "vtv_prime": "📺", "wechat": "💬", "windows": "🪟", "wink": "😉", "xingtu": "✨",
     "youku": "▶️", "zoom": "📹", "other": "📦",
+    "airtable": "🗂️", "bybit": "🪙", "framer": "🔷", "granola": "🥣", "hbo_max": "🎦", "ilovepdf": "📄",
+    "instagram": "📸", "ipvanish": "🛡️", "jam": "🍓", "linear": "📏", "mobbin": "📱", "n8n": "🔗",
+    "onlyfans": "🔵", "paypal": "💳", "prime_video": "🎬", "railway": "🚆", "replit": "🧩", "steam": "🎮",
+    "udemy": "🎓", "unity": "🎲",
 }
 
 

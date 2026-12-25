@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from app.bot.handlers import (
-    CATALOG_BUTTON_LIMIT, CATALOG_PAGE, CatalogSync, ShopBot,
+    CATALOG_BUTTON_LIMIT, CATALOG_PAGE, CatalogSync, ShopBot, load_icon_ids,
 )
 from app.bot.navigation import BRAND_MARKERS, BRANDS, product_brand
 from app.config import Settings
@@ -313,6 +313,23 @@ class CatalogTests(TestCase):
         bot.callback({"id": "turn", "from": {"id": 101}, "message": {"chat": {"id": 101}, "message_id": 9},
                       "data": turn[-1]["callback_data"]})
         self.assertEqual(turn[-1]["callback_data"], "source:1")
+
+    def test_a_product_of_a_brand_with_a_logo_leaves_the_other_folder(self):
+        for name, brand in {
+            "🚀 Google Flow Ultra – 45.000 Credits": "gemini", "[Slot] Ultra 20x | 5K Credit": "gemini",
+            "PRE - SLOT ULTRA X20 0 CREDIT 30D": "gemini", "Doulingo Super 12 Tháng": "duolingo",
+            "Eleven Reader Ultra Plan 12M": "elevenlabs", "BM3 - FULL 3 TK - LIMIT 50$": "facebook",
+            "3. CLONE REG NEW - VER MAIL": "facebook", "Ngoại Cổ - 1000XX - On2Fa": "facebook",
+            "Instagram Clone On 2FA": "instagram", "Amazon prime Vedio 6m": "prime_video", "VTV Prime 1 tháng": "vtv_prime",
+            "HBO MAX STANDARD PRIVATE": "hbo_max", "Raiway Hobby 12 Tháng": "railway", "iLovePdf Premium 1 Năm": "ilovepdf",
+            "Tài Khoản Onlyfan 100$": "onlyfans", "Proxy VietNam Xoay IPV6": "other", "Gmail ngoại cổ": "gmail",
+            "SLOT ULTRA + ANTIGRAVITY X20": "antigravity", "Twitter Ngoại Cổ - Very Hotmail": "outlook",
+            "CLONE NGOẠI - VER HOTMAIL": "facebook",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(product_brand(name), brand)
+        self.assertEqual(set(load_icon_ids("emoji_ids")), set(BRANDS))
+        self.assertEqual(set(BRAND_MARKERS), set(BRANDS))
 
     def test_brand_markers_are_emoji(self):
         # A product card wraps the marker in <tg-emoji>: Telegram refuses the card when it is not an emoji (✦, ◈, ◉).
