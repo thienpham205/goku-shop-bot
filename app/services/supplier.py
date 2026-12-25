@@ -376,6 +376,7 @@ class Fulfillment:
     content: str | None = None
     provider_code: str | None = None
     delay: int = 0
+    cost: int | None = None  # VND the source asked for the whole order, when it was read right before buying
 
 
 # How soon an order a source still works on is asked about again; BankOrders.finish spaces them out when many wait.

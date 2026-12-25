@@ -275,12 +275,13 @@ class ShopToolsTests(TestCase):
         self.assertEqual((order["amount"], order["cost"]), (70_000, 55_000))
         bought = []
         with patch("app.bot.handlers.fulfill_provider", side_effect=lambda kind, key, job, rate, test: bought.append(
-                (kind, key, job["product_id"], job["cost"], rate)) or Fulfillment("fulfilled", "acc|pw", "S-1")):
+                (kind, key, job["product_id"], job["cost"], rate)) or Fulfillment("fulfilled", "acc|pw", "S-1", cost=51_000)):
             self.bot.process_bank_work()
             self.bot.process_bank_work()
         self.assertEqual(bought, [("sson", "sson-key", "sson:7", 55_000, 25_000)])
         self.assertEqual(self.orders.get(order["code"], 200)["delivery"], "acc|pw")
         self.assertEqual((market.balance("me"), market.balance("admin")), (45_000, 55_000))
+        self.assertEqual((market.trades("me")[0]["cost"], market.trades("me")[0]["source_cost"]), (55_000, 51_000))
         market.configure_provider("sson", "", "admin")
         self.assertEqual(market.supply(listing)[1], 0)  # no key: nothing to sell there
 
@@ -341,6 +342,7 @@ class ShopToolsTests(TestCase):
         self.assertEqual(bought, [("admin-key", "src1")])  # bought at the source with the admin's key
         self.assertEqual(self.orders.get(order["code"], 200)["delivery"], "acc|pw")
         self.assertEqual((market.balance("me"), market.balance("admin")), (60_000, 40_000))
+        self.assertEqual(market.trades("me")[0]["source_cost"], 40_000)  # not told by the purchase: the catalog's price
         job = {"code": order["code"], "product_id": product_id, "cost": 40_000, "quantity": 1}
         market.settle_source("me", job, Fulfillment("fulfilled", "acc|pw", "SRC-1"))
         self.assertEqual((market.balance("me"), market.balance("admin")), (60_000, 40_000))  # charged once

@@ -10,7 +10,7 @@ from html import unescape
 import json
 from math import ceil
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Callable
 from urllib.error import HTTPError, URLError
@@ -520,7 +520,7 @@ def fulfill(kind, key, order, rate, test=False):
     if not key:
         return Fulfillment("review")
     sku, quantity, reference = order["product_id"].split(":", 1)[1], order["quantity"], order["order_id"]
-    code, again = order.get("provider_code"), order["attempts"] > 1
+    code, again, cost = order.get("provider_code"), order["attempts"] > 1, None
     try:
         if order["state"] == "supplier_pending":
             found = purchase(kind, key, sku, quantity, reference) if kind == "sson" else lookup(kind, key, reference, code)
@@ -530,6 +530,7 @@ def fulfill(kind, key, order, rate, test=False):
             price = live and vnd_price(live["price"], PROVIDERS[kind].currency, rate)
             if not price or price * quantity > order["cost"] or (live["stock"] is not None and live["stock"] < quantity):
                 return Fulfillment("rejected")
+            cost = price * quantity
         elif kind in FINDS_BY_REFERENCE:
             found = lookup(kind, key, reference, None)
             if found[0] != "missing":
@@ -539,7 +540,7 @@ def fulfill(kind, key, order, rate, test=False):
         found = purchase(kind, key, sku, quantity, reference)
         if found[0] == "refused" and again and kind not in FINDS_BY_REFERENCE:
             return Fulfillment("review")  # e.g. no balance left because the first, unanswered order took it
-        return outcome(found, quantity)
+        return replace(outcome(found, quantity), cost=cost)
     except CatalogError:
         return Fulfillment("queued", delay=60)  # only the price check raises this: nothing was bought
     except (Unclear, KeyError, AttributeError, TypeError, ValueError):

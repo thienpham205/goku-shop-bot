@@ -143,6 +143,8 @@ class BuyingTests(TestCase):
                 self.assertEqual((result.state, result.content, len(self.posts)), ("fulfilled", goods, 1))
                 sent = str(self.posts[0])
                 self.assertEqual("TMS1" in sent, kind in IDEMPOTENT | {"mailaobing"})  # our reference goes along wherever it is taken
+        one, two = (self.buy("sson", [(200, DELIVERED["sson"][0])], quantity=count).cost for count in (1, 2))
+        self.assertTrue(0 < one <= 10**6 and two == one * 2)  # what the source asked, for the whole order
 
     def test_a_lost_answer_never_buys_twice(self):
         lost = Unclear("timeout")
