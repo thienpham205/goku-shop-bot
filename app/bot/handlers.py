@@ -480,7 +480,7 @@ class ShopBot:
             [menu_button("language", "lang")],
         ]
         if self.bank_orders:
-            rows.insert(1, [menu_button("wallet", "wallet")])
+            rows.insert(2, [menu_button("wallet", "wallet")] + ([menu_button("api", "api")] if self.api_origin() else []))
         if chat in self.settings.admin_ids and not self.global_bot:
             rows.append([menu_button("sepay_admin", "sepay")])
         text = f"{self.menu_emoji('shop', '🛍')} <b>{escape(self.settings.shop_name)}</b>"
@@ -1655,8 +1655,6 @@ class ShopBot:
             text += "\n\n" + t("referral_link", reward=reward, link=f"https://t.me/{self.username}?start=ref{chat}",
                                 invited=invited, earned=vnd(earned))
         rows = [[button(t("orders"), "orders")], [button(t("menu"), "home")]]
-        if self.api_origin():
-            rows.insert(1, [button(t("api"), "api")])
         self.show(chat, text, rows, message_id, parse_mode="HTML")
 
     def api_origin(self):

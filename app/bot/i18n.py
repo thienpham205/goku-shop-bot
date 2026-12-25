@@ -295,7 +295,7 @@ MESSAGES = {
     "profile_title": ("Hồ sơ khách hàng", "Customer profile"),
     "profile_name": ("Tên: {name}", "Name: {name}"),
     "profile_spent": ("Tổng đã giao dịch: {amount}", "Total spent: {amount}"),
-    "api": ("🔑 API mua hàng", "🔑 Purchase API"),
+    "api": ("🔗 Liên kết API", "🔗 API access"),
     "api_text": ("🔑 <b>API mua hàng</b>\n\nKết nối web hoặc bot của bạn để tự động mua hàng tại shop, giá và số dư ví như trong bot này.\n\n"
                  "API key:\n<code>{secret}</code>\n\nĐịa chỉ API:\n<code>{url}</code>\n\n"
                  "⚠️ Ai có key này đều tiêu được tiền trong ví của bạn. Nếu lộ key, bấm Đổi key.",
