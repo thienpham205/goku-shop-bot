@@ -190,7 +190,7 @@ class WalletTests(TestCase):
             self.click(bank[0]["callback_data"])
             self.assertIn("mã định danh", self.api.sent("sendMessage")[-1]["text"])
             self.assertFalse(self.orders.history(200))
-            self.purchase_reply("https://example.test/invite/abc", 27)
+            self.purchase_reply("https://example.test/invite/abc", 28)  # 27 said the payment was being made
             confirmation = self.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
             self.assertFalse(self.api.sent("sendPhoto"))
             self.click(confirmation, message_id=28)

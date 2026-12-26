@@ -26,7 +26,7 @@ from app.services.payments.binance import (
 )
 from app.services.payments.sepay import SepayError
 from app.services.payments.sepay_orders import (
-    MAX_TOPUP, QUOTE_SECONDS, STATES, TOPUP_STATES, VN_TIME,
+    DIRECT_SECONDS, MAX_TOPUP, QUOTE_SECONDS, STATES, TOPUP_STATES, VN_TIME,
     SupplierFundsUnavailable, fetch_qr_image, promotions, qr_details, shop_price, transfer_for, usdt_cents,
 )
 from app.services.shop import GLOBAL_BOT, HANDMADE, VN_BOT
@@ -986,8 +986,9 @@ class ShopBot:
         self.send(chat, "\n".join(lines), parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
 
     def source_invoice(self, chat, reference, *, method=None, price=None, checkout_message=None, inputs=None, quantity=None,
-                       emails=(), received=False):
-        """received: the wallet was just filled by a direct payment for this very order."""
+                       emails=(), received=False, patient=False):
+        """received: the wallet was just filled by a direct payment for this very order. patient: a source that does not
+        answer raises CatalogError, for the caller to try again later, instead of telling the buyer."""
         t = translator(self.store.language(chat))
         settings = self.settings
         key = self.catalog_source()[0]
@@ -1015,6 +1016,8 @@ class ShopBot:
             try:
                 snapshot = self.sync.checkout_snapshot()
             except CatalogError:
+                if patient:
+                    raise
                 self.send(chat, t("price_unavailable"))
                 return
         _, stock = self.source_stock(snapshot)
@@ -1083,14 +1086,11 @@ class ShopBot:
                 listing = self.market.source_listing(product.product_id) if self.market else None
                 if listing and not settings.test:
                     # the admin's source balance pays the source; it must cover this order too
-                    if monotonic() < self.balance_retry_after:
-                        raise SupplierFundsUnavailable
                     kind = provider_kind(listing["sku"])
-                    balance = min(balance, self.market.provider_balance(kind) if kind else fetch_balance(self.catalog_source()[0]))
+                    balance = min(balance, self.read_balance(partial(self.market.provider_balance, kind) if kind else
+                                                             partial(fetch_balance, self.catalog_source()[0])))
             elif not settings.test and not product.product_id.startswith(OWN_PREFIX):
-                if monotonic() < self.balance_retry_after:
-                    raise SupplierFundsUnavailable
-                balance = fetch_balance(settings.supplier_key)
+                balance = self.read_balance(partial(fetch_balance, settings.supplier_key))
             if direct:
                 ready = self.bank_orders.can_order(chat, product, price, inputs, quantity, max(1, len(emails)), balance)
             elif len(emails) > 1:
@@ -1102,9 +1102,10 @@ class ShopBot:
             else:
                 order = self.bank_orders.create(chat, product, expected_price=price, checkout_message=checkout_message,
                                                 inputs=inputs, quantity=quantity, supplier_balance=balance)
-        except CatalogError as error:
-            self.balance_retry_after = monotonic() + max(10, error.retry_after)
-            self.send(chat, t("supplier_funds_unavailable"))
+        except CatalogError:
+            if patient:
+                raise
+            self.send(chat, t("supplier_check_failed"))
             return
         except SupplierFundsUnavailable:
             self.send(chat, t("supplier_funds_unavailable"))
@@ -1145,6 +1146,34 @@ class ShopBot:
             self.send_bank_qr(chat, order)
         else:
             self.bank_order_status(chat, order["code"])
+
+    def pay(self, chat, reference, **choice):
+        """source_invoice after a payment button: the sources and Binance can take seconds, so the buyer sees at once that
+        it is being made."""
+        note = self.send(chat, translator(self.store.language(chat))("creating_payment"))
+        try:
+            self.source_invoice(chat, reference, **choice)
+        finally:
+            if isinstance(note, dict):
+                try:
+                    self.api.call("deleteMessage", chat_id=chat, message_id=note["message_id"])
+                except TelegramError:
+                    LOG.warning("Chưa xóa được tin đang tạo thanh toán")
+
+    def read_balance(self, read):
+        """A source's balance at checkout, asked once more when its answer was lost."""
+        if monotonic() < self.balance_retry_after:
+            raise CatalogError("Nguồn vừa không trả lời.")
+        started = monotonic()
+        while True:
+            try:
+                return read()
+            except CatalogError as error:
+                LOG.warning("Chưa đọc được số dư nguồn khi thanh toán: %s", error)
+                if error.retry_after or error.credentials_invalid or started is None or monotonic() - started > 10:
+                    self.balance_retry_after = monotonic() + max(10, error.retry_after)
+                    raise
+                started = None
 
     def sepay_ready(self):
         settings = self.settings
@@ -1279,7 +1308,8 @@ class ShopBot:
         bought = partial(self.bank_orders.order_for_checkout, chat, wanted["message"], wanted["reference"])
         if not bought():
             self.source_invoice(chat, wanted["reference"], method="wallet", price=wanted["price"], checkout_message=wanted["message"],
-                                inputs=wanted["inputs"], quantity=wanted["quantity"], emails=wanted["emails"], received=True)
+                                inputs=wanted["inputs"], quantity=wanted["quantity"], emails=wanted["emails"], received=True,
+                                patient=time() < row["created"] + 2 * DIRECT_SECONDS)
             if bought():
                 return
         self.topup_status(chat, row["code"])
@@ -2141,11 +2171,11 @@ class ShopBot:
             self.choose_quantity(chat, choice[1], choice[2])
         elif action in {"wc", "wp", "qp"} and type(message_id) is int and (choice := PAYMENT_CHOICE.fullmatch(value)):
             method = {"wc": "wallet_preview", "wp": "wallet", "qp": "bank"}[action]
-            self.source_invoice(chat, choice[1], method=method, price=int(choice[2]),
-                                checkout_message=int(choice[3]) if choice[3] else message_id)
+            (self.source_invoice if action == "wc" else self.pay)(
+                chat, choice[1], method=method, price=int(choice[2]), checkout_message=int(choice[3]) if choice[3] else message_id)
         elif action == "qx" and type(message_id) is int and (choice := DIRECT_CHOICE.fullmatch(value)):
-            self.source_invoice(chat, choice[2], method=choice[1], price=int(choice[3]),
-                                checkout_message=int(choice[4]) if choice[4] else message_id)
+            self.pay(chat, choice[2], method=choice[1], price=int(choice[3]),
+                     checkout_message=int(choice[4]) if choice[4] else message_id)
         elif action in {"pc", "pb", "pw", "px"} and ORDER_ID.fullmatch(value.rpartition(":")[2]):
             channel, _, token = value.rpartition(":")
             draft = self.purchase_drafts.get(chat)
@@ -2157,10 +2187,10 @@ class ShopBot:
             else:
                 method = draft.method if action == "pc" else "wallet" if action == "pw" or len(draft.emails) > 1 else "bank"
             if method and (action == "pc" or draft.quantity is not None):
-                self.source_invoice(chat, source_ref(draft.product.product_id), method=method, price=draft.price,
-                                    # a chosen quantity is paid once from the message that sums it up
-                                    checkout_message=message_id if draft.method is None else draft.checkout_message,
-                                    inputs=draft.inputs, quantity=draft.quantity, emails=draft.emails)
+                self.pay(chat, source_ref(draft.product.product_id), method=method, price=draft.price,
+                         # a chosen quantity is paid once from the message that sums it up
+                         checkout_message=message_id if draft.method is None else draft.checkout_message,
+                         inputs=draft.inputs, quantity=draft.quantity, emails=draft.emails)
         elif action == "bo" and re.fullmatch(r"TMS[0-9A-F]{12}", value):
             self.bank_order_status(chat, value)
         elif action == "sourceitem" and re.fullmatch(r"[a-f0-9]{24}", value):
@@ -2331,7 +2361,7 @@ class ShopBot:
                     self.buy_paid(deposit)
                 else:
                     self.topup_status(deposit["buyer"], deposit["code"])
-            except TelegramError:
+            except (TelegramError, CatalogError):  # tried again in a minute
                 self.bank_orders.topup_notified(deposit["code"], False)
             else:
                 self.bank_orders.topup_notified(deposit["code"], True)

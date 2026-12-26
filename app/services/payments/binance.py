@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from threading import RLock
 from time import monotonic, time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -54,6 +55,8 @@ class BinanceTopups:
     _history: dict = field(default_factory=dict, init=False, repr=False)
     _destinations: dict = field(default_factory=dict, init=False, repr=False)
     _verified_pay_id: str = field(default="", init=False, repr=False)
+    # The bot reads for a buyer while its worker looks for payments: one waits for the other's answer.
+    _lock: RLock = field(default_factory=RLock, init=False, repr=False, compare=False)
 
     @classmethod
     def from_config(cls, values):
@@ -88,6 +91,10 @@ class BinanceTopups:
             raise BinanceError("Chưa đọc được dữ liệu Binance.") from None
 
     def destination(self, channel):
+        with self._lock:
+            return self._read_destination(channel)
+
+    def _read_destination(self, channel):
         if not self.ready(channel):
             raise BinanceError("Phương thức chưa sẵn sàng.")
         if channel == "binance_pay":
@@ -124,6 +131,10 @@ class BinanceTopups:
         return destination
 
     def history(self, channel):
+        with self._lock:
+            return self._read_history(channel)
+
+    def _read_history(self, channel):
         now = monotonic()
         valid_until, rows = self._history.get(channel, (0, []))
         if now < valid_until:

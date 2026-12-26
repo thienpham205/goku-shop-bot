@@ -13,7 +13,7 @@ from app.config import Settings
 from app.services.payments.binance import BinanceTopups
 from app.services.payments.sepay_orders import DIRECT_SECONDS, BankOrders
 from app.services.shop import GLOBAL_BOT, ShopStore
-from app.services.supplier import OWN_PREFIX, Fulfillment, source_ref
+from app.services.supplier import OWN_PREFIX, CatalogError, Fulfillment, source_ref
 from tests.test_shop_tools import ReplyingTelegram
 from tests.test_wallet import InlineExecutor
 
@@ -162,6 +162,40 @@ class GlobalBotTests(TestCase):
         sent = str(self.world.api.sent("sendMessage"))
         self.assertIn("Received 4.00 USDT", sent)
         self.assertIn("acc2|pw2", sent)
+
+    def test_the_buyer_sees_at_once_that_a_payment_is_being_made(self):
+        action = self.choose()
+        before = len(self.world.api.calls)
+        self.quote(action)
+        made = [(name, params) for name, params in self.world.api.calls[before:] if name != "answerCallbackQuery"]
+        self.assertEqual([name for name, _ in made], ["sendMessage", "sendMessage", "deleteMessage"])
+        self.assertIn("Creating your payment", made[0][1]["text"])
+        self.assertIn("Pay with Binance Pay", made[1][1]["text"])
+        note = next(number for number, (_, params) in enumerate(self.world.api.calls, 1) if params is made[0][1])
+        self.assertEqual(made[2][1]["message_id"], note)
+
+    def test_a_source_that_does_not_answer_is_asked_again(self):
+        product = replace(self.product(self.world), product_id="src")
+        self.world.settings = replace(self.world.settings, test=False)
+        self.world.sync.checkout_snapshot = lambda: None
+        self.world.source_stock = lambda snapshot=None: (None, [(product, 2)])
+        self.click(self.world, f"pn:{source_ref('src')}:1")
+        action = f"px:binance_pay:{self.world.purchase_drafts[300].token}"
+        lost = CatalogError("lost")
+        with patch("app.bot.handlers.fetch_balance", side_effect=[lost, 100_000]):
+            row = self.quote(action)  # one lost answer is not the buyer's concern
+        self.assertIsNotNone(row)
+        with patch("app.bot.handlers.fetch_balance", side_effect=lost) as fetch:
+            self.click(self.world, action)
+            self.assertIn("about 10 seconds", self.world.api.sent("sendMessage")[-1]["text"])
+            self.assertEqual(fetch.call_count, 2)
+            self.pay(row)  # the money is here but the source does not answer: the order waits, nothing is said yet
+            self.assertEqual((self.orders(), self.world.bank_orders.topup(row["code"], 300)["notified"]), ([], 0))
+            self.assertNotIn(row["code"], self.world.api.sent("sendMessage")[-1]["text"])
+        self.world.balance_retry_after = 0
+        with patch("app.bot.handlers.fetch_balance", return_value=100_000):
+            self.world.buy_paid(self.world.bank_orders.topup(row["code"], 300))
+        self.assertEqual([order["state"] for order in self.orders()], ["paid"])
 
     def test_one_checkout_paid_twice_buys_once(self):
         action = self.choose()
