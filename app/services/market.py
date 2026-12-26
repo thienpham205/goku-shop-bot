@@ -208,10 +208,10 @@ class Market:
                         raise
         # A trade of a product handed over by hand waits in 'taking' until its seller does that; email: whom a slot is
         # for; told: the seller's bot has announced it; source_cost: what the admin paid the source for it (NULL: not
-        # known, or the seller's own goods). Only the admin may see that.
+        # known, or the seller's own goods), provider_code: the source's order code. Only the admin may see those.
         trade_columns = {row[1] for row in self.db.execute("PRAGMA table_info(trades)")}
         for column in ("manual INTEGER NOT NULL DEFAULT 0", "email TEXT NOT NULL DEFAULT ''", "told INTEGER NOT NULL DEFAULT 0",
-                       "source_cost INTEGER"):
+                       "source_cost INTEGER", "provider_code TEXT"):
             if column.split()[0] not in trade_columns:
                 try:
                     self.db.execute(f"ALTER TABLE trades ADD COLUMN {column}")
@@ -348,6 +348,10 @@ class Market:
             self.source_cache = (fetched, {product.product_id: product for product in self.source.load()[1]})
         return self.source_cache[1] | self.provider_products()
 
+    def source_codes(self):
+        """The source orders that already belong to an order of some shop."""
+        return {row[0] for row in self.db.execute("SELECT provider_code FROM trades WHERE provider_code IS NOT NULL")}
+
     def sync_source(self):
         """Fetch the source catalog with the admin's key and list every product as the admin's. Returns the count.
 
@@ -452,10 +456,10 @@ class Market:
                     source_cost = unit * job["quantity"]
                 self.db.execute("""
                     INSERT INTO trades (reseller, code, listing_id, seller, database, sku, name, quantity, cost, state, delivery, created,
-                        email, source_cost)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'done', ?, ?, ?, ?)
+                        email, source_cost, provider_code)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'done', ?, ?, ?, ?, ?)
                 """, (reseller, job["code"], listing["id"], listing["seller"], SOURCE, listing["sku"], listing["name"],
-                      job["quantity"], cost, result.content, now, slot_email(job), source_cost))
+                      job["quantity"], cost, result.content, now, slot_email(job), source_cost, result.provider_code))
                 self.db.executemany("INSERT INTO ledger (account, kind, reference, delta, created) VALUES (?, ?, ?, ?, ?)",
                                     ((reseller, "purchase", reference, -cost, now), (listing["seller"], "sale", reference, cost, now)))
             elif result.state == "rejected" and trade and trade["state"] == "done":

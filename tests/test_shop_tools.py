@@ -372,15 +372,16 @@ class ShopToolsTests(TestCase):
         bought = []
 
         def buy(key, job, test):
-            bought.append((key, job["product_id"]))
+            bought.append((key, job["product_id"], job["source_name"], job["taken"]))
             return Fulfillment("fulfilled", "acc|pw", "SRC-1")
 
         with patch("app.bot.handlers.fulfill_order", side_effect=buy):
             self.bot.process_bank_work()
             self.bot.process_bank_work()
-        self.assertEqual(bought, [("admin-key", "src1")])  # bought at the source with the admin's key
+        self.assertEqual(bought, [("admin-key", "src1", source[0].name, set())])  # bought at the source with the admin's key
         self.assertEqual(self.orders.get(order["code"], 200)["delivery"], "acc|pw")
         self.assertEqual((market.balance("me"), market.balance("admin")), (60_000, 40_000))
+        self.assertEqual(market.source_codes(), {"SRC-1"})  # no other shop's order may take it for its own
         self.assertEqual(market.trades("me")[0]["source_cost"], 40_000)  # not told by the purchase: the catalog's price
         job = {"code": order["code"], "product_id": product_id, "cost": 40_000, "quantity": 1}
         market.settle_source("me", job, Fulfillment("fulfilled", "acc|pw", "SRC-1"))

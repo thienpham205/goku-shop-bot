@@ -2317,11 +2317,15 @@ class ShopBot:
                     self.bank_job = (job, work)
                     return True
                 # The order's cost is the market price the shop pays; the source is asked for its own price.
-                paid = sale_cost(self.market.source_products().get(listing["sku"]), quantity=job["quantity"]) or job["cost"]
-                work = self.executor.submit(fulfill_order, self.catalog_source()[0], {**job, "product_id": listing["sku"], "cost": paid},
-                                            self.settings.test)
+                source = self.market.source_products().get(listing["sku"])
+                paid = sale_cost(source, quantity=job["quantity"]) or job["cost"]
+                work = self.executor.submit(fulfill_order, self.catalog_source()[0],
+                                            {**job, "product_id": listing["sku"], "cost": paid,
+                                             "source_name": source.name if source else listing["name"],
+                                             "taken": self.bank_orders.source_codes() | self.market.source_codes()}, self.settings.test)
             else:
-                work = self.executor.submit(fulfill_order, self.settings.supplier_key, job, self.settings.test)
+                work = self.executor.submit(fulfill_order, self.settings.supplier_key,
+                                            {**job, "source_name": job["title"], "taken": self.bank_orders.source_codes()}, self.settings.test)
             self.bank_job = (job, work)
         return bool(self.bank_job)
 

@@ -1,7 +1,9 @@
 import json
+import logging
 import sqlite3
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
 from math import inf
@@ -13,6 +15,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from app.bot.i18n import translator
 
 
+LOG = logging.getLogger("shop")
 PRODUCTS_URL = "https://canboso.com/api/v2/telegram-buyer/products"
 GROUPS = {"account": "Tài khoản", "slot": "Suất đăng ký", "upgrade_account": "Nâng cấp", "other": "Khác"}
 GGPAY_PRODUCT_ID = "6b152c43cae46527e0d696c8"
@@ -416,23 +419,31 @@ def fulfill_order(key, order, test=False):
                       data=json.dumps(payload).encode("utf-8"),
                       headers={"Content-Type": "application/json", "Accept": "application/json",
                                "Idempotency-Key": order["order_id"]})
+    result, unanswered = None, Fulfillment("sending", delay=45)
     try:
         with build_opener(NoRedirect()).open(request, timeout=9) as response:
             result = json.loads(response.read(192_000))
     except HTTPError as error:
         with error:
-            if (first_attempt or waiting_for_funds) and error.code in {400, 401, 404}:
-                try:
-                    if json.loads(error.read(16_384)).get("success") is False:
-                        return Fulfillment("rejected")
-                except (OSError, ValueError, AttributeError):
-                    pass
+            try:
+                answer = json.loads(error.read(16_384))
+                refused = answer.get("success") is False
+                reason = f"{answer.get('code') or ''} {answer.get('message') or ''}".strip()
+            except (OSError, ValueError, AttributeError):
+                refused, reason = False, ""
+            LOG.warning("Nguồn trả HTTP %s cho lệnh mua %s lần %s: %s", error.code, order["order_id"], order["attempts"],
+                        re.sub(r"\S+@\S+", "<email>", reason)[:200])
             delay = error.headers.get("Retry-After", "")
-            return Fulfillment("sending", delay=max(30, int(delay)) if re.fullmatch(r"[0-9]{1,8}", delay) else 45)
-    except (URLError, ValueError, OSError):
-        return Fulfillment("sending", delay=45)
+            if (first_attempt or waiting_for_funds) and error.code in {400, 401, 404} and refused:
+                unanswered = Fulfillment("rejected")
+            elif re.fullmatch(r"[0-9]{1,8}", delay):
+                unanswered = Fulfillment("sending", delay=max(30, int(delay)))
+    except (URLError, ValueError, OSError) as error:
+        LOG.warning("Nguồn không trả lời lệnh mua %s lần %s (%s)", order["order_id"], order["attempts"], type(error).__name__)
     if not isinstance(result, dict) or result.get("success") is not True or not isinstance(result.get("order"), dict):
-        return Fulfillment("sending", delay=45)
+        # By the third try every other shop's purchase of that minute has its code on record. Goods sent back as
+        # accounts are not in the order list, so only an order made for the buyer's own email or account is looked for.
+        return inputs and order["attempts"] > 2 and find_lost_order(key, order, quantity, unanswered.delay) or unanswered
     purchased = result["order"]
     code = purchased.get("orderCode")
     code = code if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", code) else None
@@ -455,6 +466,27 @@ def fulfill_order(key, order, test=False):
     if len(reports) < quantity:
         return Fulfillment("review", provider_code=code)
     return Fulfillment("fulfilled", "\n\n".join(reports), code)
+
+
+def find_lost_order(key, order, quantity, delay):
+    """The outcome of an order whose purchase the source took without its answer reaching us, found in the source's list
+    of latest orders; None when the source has no such order. Taken only when a single order fits that no other shop
+    order has (order["taken"]: their codes); in doubt the order stays as it is, and a person checks it in the end."""
+    unsure, since = Fulfillment("sending", delay=max(60, delay)), order["confirmed_at"] - 60
+    request = Request(PRODUCTS_URL.removesuffix("/products") + "/orders", headers={"Accept": "application/json", "x-buyer-key": key})
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=10) as response:
+            result = json.loads(response.read(400_000))
+        rows = [(datetime.fromisoformat(row["createdAt"].replace("Z", "+00:00")).timestamp(), row) for row in result["orders"]]
+        found = [(row["orderCode"], row["quantity"], row["payment"]["amount"]) for created, row in rows
+                 if created >= since and row["productName"] == order["source_name"] and row["orderCode"] not in order["taken"]]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return unsure
+    if len(found) == 1 and found[0][1:] == (quantity, order["cost"]):
+        LOG.warning("Tìm lại được đơn nguồn %s cho %s", found[0][0], order["order_id"])
+        return Fulfillment("supplier_pending", provider_code=found[0][0])
+    # an empty search says "no order" only when the list reaches back to the purchase
+    return None if not found and any(created < since for created, _ in rows) else unsure
 
 
 def check_supplier_order(key, code):

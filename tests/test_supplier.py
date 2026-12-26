@@ -1,6 +1,7 @@
 import json
 from concurrent.futures import Future
 from decimal import Decimal
+from email.message import Message
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -102,6 +103,36 @@ class CatalogTests(TestCase):
         self.assertEqual(request.get_method(), "GET")
         self.assertEqual(parse_qs(urlsplit(request.full_url).query), {"orderCode": ["UPGRADE123"]})
         fetch.assert_called_once()
+
+    @patch("app.services.supplier.build_opener")
+    def test_a_purchase_whose_answer_was_lost_is_found_in_the_sources_orders(self, opener):
+        def row(code="S1", name="Slot", amount=250_000, at="2026-12-26T11:18:20.807Z"):
+            return {"orderCode": code, "productName": name, "status": "completed", "quantity": 1,
+                    "payment": {"amount": amount, "currency": "VND"}, "createdAt": at}
+
+        def ask(rows, **changes):
+            refusal = HTTPError("https://x", 400, "", Message(), BytesIO(b'{"success":false,"message":"a@b.co already sent"}'))
+            opener.return_value.open.side_effect = [refusal, BytesIO(json.dumps({"success": True, "orders": rows}).encode())]
+            job = {"state": "sending", "attempts": 3, "cost": 250_000, "product_id": "slot", "order_id": "TMS1", "confirmed_at": 1798283894,
+                   "purchase_data": '{"quantity":1,"customer_email":"a@b.co"}', "source_name": "Slot", "taken": {"OLD"}}
+            with self.assertLogs("shop") as logs:
+                result = fulfill_order("fixture", job | changes)
+            self.assertNotIn("a@b.co", str(logs.output))
+            return result.state, result.provider_code
+
+        before = row("S0", at="2026-12-26T09:00:00.000Z")
+        self.assertEqual(ask([row(), row("OLD"), row("S2", "Other"), before]), ("supplier_pending", "S1"))
+        self.assertEqual(ask([row(), row("S2"), before]), ("sending", None))  # which one is ours?
+        self.assertEqual(ask([row(amount=1), before]), ("sending", None))
+        self.assertEqual(ask([before]), ("sending", None))
+        self.assertEqual(ask([row()], attempts=2), ("sending", None))  # another shop's purchase may still be on its way
+        with patch("app.services.supplier.fetch_balance", return_value=10**9), patch("app.services.supplier.fetch_products", return_value=[
+                SupplierProduct("slot", "Slot", "slot", "250000", "VND", None, "", {"customerEmail": True})]):
+            waiting = {"state": AWAITING_SUPPLIER_FUNDS}
+            self.assertEqual(ask([row(), before], **waiting), ("supplier_pending", "S1"))  # not refunded: the source has the order
+            self.assertEqual(ask([row(), row("S2"), before], **waiting)[0], "sending")
+            self.assertEqual(ask([row("S9", "Other")], **waiting)[0], "sending")  # the list does not reach back far enough
+            self.assertEqual(ask([before], **waiting)[0], "rejected")
 
     @patch("app.services.supplier.build_opener")
     def test_supplier_cancellation_cancels_the_shop_order(self, opener):

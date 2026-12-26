@@ -363,6 +363,10 @@ class BankOrders:
             return credit * percent // 100
         return 0
 
+    def source_codes(self):
+        """The source orders that already belong to an order of this shop."""
+        return {row[0] for row in self.db.execute("SELECT provider_code FROM bank_orders WHERE provider_code IS NOT NULL")}
+
     def hold_for_shop(self, job):
         """A paid slot order waits for the shop to hand it over by hand."""
         with self.db:
