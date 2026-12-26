@@ -670,6 +670,10 @@ class ShopBot:
         pinned = [[self.product_button(chat, item, count, offers.get(item.product_id), f"si:{source_ref(item.product_id)}:source")]
                   for item, count in featured]
         text = t("catalog_empty" if fetched is None else "choose_product")
+        # Shops can put their greeting and community links in the opening paragraph.
+        intro = (self.settings.welcome or "").strip().split("\n\n", 1)[0]
+        if fetched is not None and "https://t.me/" in intro:
+            text = escape(intro)
         # The shop designed this menu as one screen, so it turns into pages only when Telegram could not show it whole.
         size = max(1, len(rows))
         if sum(map(len, rows + pinned + footer)) > CATALOG_BUTTON_LIMIT:
