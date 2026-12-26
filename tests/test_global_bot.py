@@ -1,15 +1,17 @@
 """A shop's Global bot: same products, stock and orders as its Vietnam bot, but USDT prices and wallets."""
 
+import json
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 from app.bot.handlers import ShopBot
 from app.config import Settings
 from app.services.payments.binance import BinanceTopups
-from app.services.payments.sepay_orders import BankOrders
+from app.services.payments.sepay_orders import DIRECT_SECONDS, BankOrders
 from app.services.shop import GLOBAL_BOT, ShopStore
 from app.services.supplier import OWN_PREFIX, Fulfillment, source_ref
 from tests.test_shop_tools import ReplyingTelegram
@@ -105,8 +107,8 @@ class GlobalBotTests(TestCase):
         self.assertIn(f"pn:{reference}:1", buttons)
         self.click(self.world, f"pn:{reference}:1")
         buttons = self.world.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
-        self.assertEqual([row[0]["callback_data"][:3] for row in buttons], ["pw:", "sq:"])  # no bank transfer on the Global bot
-        self.click(self.world, buttons[0][0]["callback_data"])
+        self.assertEqual([row[0]["callback_data"][:3] for row in buttons], ["px:", "px:", "pw:", "sq:"])  # no bank transfer on the Global bot
+        self.click(self.world, buttons[2][0]["callback_data"])
         order = self.world.store.db.execute("SELECT * FROM bank_orders").fetchone()
         self.assertEqual((order["currency"], order["charged"], order["amount"], order["state"]), ("usdt", 200, 50_000, "paid"))
         self.assertEqual(orders.balance(300), 300)
@@ -120,6 +122,111 @@ class GlobalBotTests(TestCase):
         self.assertFalse(any(params.get("chat_id") == 300 and "acc1" in params.get("text", "")
                              for params in self.vn.api.sent("sendMessage")))
         self.assertTrue(any("acc1|pw1" in params.get("text", "") for params in self.world.api.sent("sendMessage")))
+
+    def quote(self, action, message=12, buyer=300):
+        """Press a direct payment button; returns the payment the bot asked for."""
+        with patch.object(BinanceTopups, "destination", return_value=("12345678", 0)):
+            self.world.callback({"id": "click", "from": {"id": buyer}, "data": action,
+                                 "message": {"chat": {"id": buyer, "type": "private"}, "message_id": message}})
+        return self.world.store.db.execute("SELECT * FROM wallet_topups ORDER BY rowid DESC LIMIT 1").fetchone()
+
+    def pay(self, row, after=0):
+        self.world.bank_orders.record_topup(row["code"], (f"tx-{row['code']}", row["crypto_units"], row["created"] + after),
+                                            channel=row["channel"])
+        with patch("app.bot.handlers.binance_transfer_for", return_value=None):
+            for _ in range(3):
+                self.world.process_bank_work()
+
+    def choose(self, quantity=1, channel="binance_pay"):
+        self.click(self.world, f"pn:{source_ref(OWN_PREFIX + 'nf')}:{quantity}")
+        return f"px:{channel}:{self.world.purchase_drafts[300].token}"
+
+    def orders(self):
+        return self.world.store.db.execute("SELECT * FROM bank_orders ORDER BY rowid").fetchall()
+
+    def test_a_direct_payment_buys_without_a_top_up(self):
+        self.vn.store.save_settings({"topup_bonus_percent": 50})
+        orders = self.world.bank_orders
+        action = self.choose(2)
+        row = self.quote(action)
+        self.assertEqual((row["channel"], row["crypto_units"] // 10_000), ("binance_pay", 400))
+        asked = self.world.api.sent("sendMessage")[-1]["text"]
+        self.assertIn("Netflix 1 tháng × 2", asked)
+        self.assertEqual(self.quote(action)["code"], row["code"])  # pressed twice, still one payment
+        self.assertNotEqual(orders.create_crypto_topup(300, 4_000_000, "binance_pay", "12345678", RATE)["code"], row["code"])
+        self.assertEqual(self.orders(), [])
+        self.pay(row)
+        order, = self.orders()
+        self.assertEqual((order["state"], order["charged"], order["delivery"]), ("fulfilled", 400, "acc1|pw1\nacc2|pw2"))
+        self.assertEqual(orders.balance(300), 0)  # no top-up bonus, nothing left over
+        sent = str(self.world.api.sent("sendMessage"))
+        self.assertIn("Received 4.00 USDT", sent)
+        self.assertIn("acc2|pw2", sent)
+
+    def test_one_checkout_paid_twice_buys_once(self):
+        action = self.choose()
+        first, second = self.quote(action), self.quote(action.replace("binance_pay", "binance_bep20"))
+        self.assertEqual(second["channel"], "binance_bep20")
+        self.pay(first)
+        self.pay(second)
+        self.assertEqual(len(self.orders()), 1)
+        self.assertEqual(self.world.bank_orders.balance(300), 200)
+        self.assertIn(second["code"], self.world.api.sent("sendMessage")[-1]["text"])
+
+    def test_a_direct_payment_that_cannot_buy_stays_in_the_wallet(self):
+        orders = self.world.bank_orders
+        sold_out, repriced, late = self.quote(self.choose(2)), self.quote(self.choose(), 13), self.quote(self.choose(), 14)
+        self.pay(late, DIRECT_SECONDS)
+        self.vn.store.upsert_product("nf", "Netflix 1 tháng", 60_000)
+        self.pay(repriced)
+        self.assertIn("price has changed", str(self.world.api.sent("sendMessage")[-2]["text"]))
+        self.vn.store.upsert_product("nf", "Netflix 1 tháng", 50_000)
+        self.vn.bank_orders.save_offer(OWN_PREFIX + "nf", 50_000, 1)
+        self.pay(sold_out)
+        self.assertEqual(self.orders(), [])
+        self.assertEqual(orders.balance(300), 800)
+        self.assertIn("8.00 USDT", self.world.api.sent("sendMessage")[-1]["text"])
+
+    def test_no_direct_payment_is_asked_for_what_cannot_be_sold(self):
+        action = self.choose(2)
+        self.vn.bank_orders.save_offer(OWN_PREFIX + "nf", 50_000, 1)
+        self.assertIsNone(self.quote(action))
+        self.click(self.vn, f"pn:{source_ref(OWN_PREFIX + 'nf')}:1")
+        self.assertNotIn("px:", str(self.vn.api.sent("sendMessage")[-1]["reply_markup"]))
+        self.vn.source_invoice(300, source_ref(OWN_PREFIX + "nf"), method="binance_pay", price=50_000, quantity=1, inputs={})
+        self.assertIsNone(self.world.store.db.execute("SELECT * FROM wallet_topups").fetchone())
+
+    def test_slots_for_several_emails_are_paid_directly_at_once(self):
+        self.vn.store.set_kind("nf", "slot")
+        reference = source_ref(OWN_PREFIX + "nf")
+        self.click(self.world, f"sq:{reference}")
+        self.world.accept_slot_emails(300, self.world.purchase_drafts[300], "a@example.com b@example.com")
+        row = self.quote(f"px:binance_pay:{self.world.purchase_drafts[300].token}")
+        self.assertEqual(row["crypto_units"] // 10_000, 400)
+        self.pay(row)
+        self.assertEqual([json.loads(order["purchase_data"])["customer_email"] for order in self.orders()],
+                         ["a@example.com", "b@example.com"])
+        self.assertEqual(self.world.bank_orders.balance(300), 0)
+
+    def test_a_product_that_asks_for_details_is_paid_directly_after_them(self):
+        product = replace(self.product(self.world), product_id="up", group="upgrade_account", available=5,
+                          purchase_requirements={"customerAccounts": True})
+        self.world.source_stock = lambda snapshot=None: (None, [(product, 5)])
+        self.world.sync.checkout_snapshot = lambda: None
+        reference = source_ref("up")
+        self.click(self.world, f"sc:{reference}")
+        buttons = self.world.api.sent("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(buttons[0][0]["callback_data"], f"qx:binance_pay:{reference}:200:12")
+        self.assertLessEqual(len(f"qx:binance_bep20:{reference}:99999999:9999999999"), 64)
+        self.click(self.world, buttons[0][0]["callback_data"])
+        draft = self.world.purchase_drafts[300]
+        self.world.accept_purchase_input(300, draft, "my-account")
+        self.assertIn("Confirm payment", str(self.world.api.sent("sendMessage")[-1]["reply_markup"]))
+        row = self.quote(f"pc:{draft.token}")
+        self.world.bank_orders.record_topup(row["code"], ("tx", row["crypto_units"], row["created"]), channel="binance_pay")
+        self.world.buy_paid(self.world.bank_orders.topup_notice())
+        order, = self.orders()
+        self.assertEqual((json.loads(order["purchase_data"])["customer_accounts"], order["state"]), (["my-account"], "paid"))
 
     def test_a_refund_goes_back_in_the_currency_paid(self):
         self.fund(300, 5_000_000)

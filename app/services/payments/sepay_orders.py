@@ -19,6 +19,8 @@ from app.services.supplier import (
 QUOTE_SECONDS = 5 * 60
 RECONCILE_SECONDS = 3 * 86400
 LATE_CHECK_SECONDS = 300
+# USDT sent in time can take minutes to arrive; a direct payment arriving later than this only fills the wallet.
+DIRECT_SECONDS = 30 * 60
 # Paid orders keep retrying the supplier this long before an operator must look at them.
 FULFILL_GIVE_UP_SECONDS = 2 * 3600
 MAX_TOPUP = 100_000_000
@@ -193,7 +195,8 @@ class BankOrders:
             topup_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(wallet_topups)")}
             for column, definition in (("channel", "TEXT NOT NULL DEFAULT 'sepay'"), ("crypto_units", "INTEGER"),
                                        ("receiver", "TEXT"), ("vnd_per_usdt", "INTEGER"),
-                                       ("currency", "TEXT NOT NULL DEFAULT 'vnd'"), ("reference", "TEXT")):
+                                       ("currency", "TEXT NOT NULL DEFAULT 'vnd'"), ("reference", "TEXT"),
+                                       ("purchase", "TEXT")):  # JSON of the order this top-up pays for
                 if column not in topup_columns:
                     self.db.execute(f"ALTER TABLE wallet_topups ADD COLUMN {column} {definition}")
             self.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS wallet_topups_crypto_quote
@@ -673,7 +676,7 @@ class BankOrders:
                 WHERE code=? AND buyer=? AND state IN ('pending','expired') AND channel<>'sepay'
             """, (reference, code, buyer)).rowcount
 
-    def create_crypto_topup(self, buyer, requested_units, channel, receiver, rate):
+    def create_crypto_topup(self, buyer, requested_units, channel, receiver, rate, purchase=None):
         cent = USDT_UNIT // 100
         if (channel not in BINANCE_CHANNELS or not receiver or type(rate) is not int or rate < 1
                 or type(requested_units) is not int or requested_units < cent or requested_units % cent):
@@ -686,7 +689,7 @@ class BankOrders:
             pending = self.pending_topups(buyer, now)
             for row in pending:
                 if (row["channel"] == channel and row["receiver"] == receiver and row["vnd_per_usdt"] == rate
-                        and requested_units < row["crypto_units"] < upper):
+                        and requested_units < row["crypto_units"] < upper and row["purchase"] == purchase):
                     return row
             if len(pending) >= 5:
                 return None
@@ -702,9 +705,9 @@ class BankOrders:
                 return None
             code = "TMSW" + token_hex(6).upper()
             self.db.execute("""
-                INSERT INTO wallet_topups (code,buyer,amount,created,channel,crypto_units,receiver,vnd_per_usdt,currency)
-                VALUES (?,?,?,?,?,?,?,?,?)
-            """, (code, buyer, amount, now, channel, units, receiver, rate, self.currency))
+                INSERT INTO wallet_topups (code,buyer,amount,created,channel,crypto_units,receiver,vnd_per_usdt,currency,purchase)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+            """, (code, buyer, amount, now, channel, units, receiver, rate, self.currency, purchase))
             return self.topup(code, buyer)
 
     def order_for_checkout(self, buyer, checkout_message, reference):
@@ -756,8 +759,15 @@ class BankOrders:
                 orders.append(order)
             return "created", orders
 
-    def add_wallet_order(self, buyer, product, price, checkout_message, inputs, quantity, supplier_balance):
-        """create_wallet_order inside the caller's transaction."""
+    def can_order(self, buyer, product, price, inputs, quantity, orders, supplier_balance):
+        """Whether this many orders could be made now for a buyer who pays from outside the wallet. Nothing is held."""
+        # shortcut: two buyers can be quoted the last unit, the later one's money stays in the wallet;
+        # count these quotes in reserved() if that happens often.
+        with self.transaction():
+            return self.add_wallet_order(buyer, product, price, None, inputs, quantity, supplier_balance, only_check=orders)[0] == "ready"
+
+    def add_wallet_order(self, buyer, product, price, checkout_message, inputs, quantity, supplier_balance, only_check=0):
+        """create_wallet_order inside the caller's transaction; only_check: see can_order."""
         now = int(time())
         if product.product_id.startswith(OWN_PREFIX) and product.available is not None:
             # counted anew: the web sells through the partner API while the bot delivers other orders
@@ -778,12 +788,14 @@ class BankOrders:
         if extra := self.bonus(product, quantity, offer):
             params["quantity"] += extra
             cost = source_cost(product, quantity=params["quantity"])
-        if self.remaining(product, offer) < params["quantity"]:
+        if self.remaining(product, offer) < params["quantity"] * max(1, only_check):
             return ("stock", None)
-        if self.balance(buyer) < price:
+        if not only_check and self.balance(buyer) < price:
             return ("balance", None)
         if cost:
-            self.require_supplier_funds(supplier_balance, cost, now)
+            self.require_supplier_funds(supplier_balance, cost * max(1, only_check), now)
+        if only_check:
+            return ("ready", None)
         code = "TMS" + token_hex(6).upper()
         details = json.dumps(params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         self.db.execute("""
@@ -892,10 +904,11 @@ class BankOrders:
             # Money that reached the shop for a top-up always lands in the wallet: a bank transfer by the
             # amount received, a crypto transfer (matched by its exact amount) by its quoted VND value.
             row = self.db.execute("""
-                UPDATE wallet_topups SET state='credited', transaction_id=?, received_amount=?, checked_after=0
+                UPDATE wallet_topups SET state='credited', transaction_id=?, received_amount=?, checked_after=0,
+                    purchase=CASE WHEN ?<created+? THEN purchase END
                 WHERE code=? AND state IN ('pending','expired') AND channel=?
-                RETURNING buyer, amount, channel, currency, crypto_units
-            """, (transaction_id,amount,code,channel)).fetchone()
+                RETURNING buyer, amount, channel, currency, crypto_units, purchase
+            """, (transaction_id,amount,paid_at,DIRECT_SECONDS,code,channel)).fetchone()
             if row:
                 credit = amount if row["channel"] == "sepay" else row["amount"]
                 worth = credit
@@ -906,7 +919,7 @@ class BankOrders:
                 self.db.execute("""
                     INSERT INTO wallet_ledger(buyer,kind,reference,delta,created,currency) VALUES (?,'topup',?,?,?,?)
                 """, (row["buyer"],code,credit,now,row["currency"]))
-                if bonus := self.topup_bonus(credit, now, worth):
+                if not row["purchase"] and (bonus := self.topup_bonus(credit, now, worth)):
                     self.db.execute("""
                         INSERT INTO wallet_ledger(buyer,kind,reference,delta,created,currency) VALUES (?,'bonus',?,?,?,?)
                     """, (row["buyer"], f"{code}-BONUS", bonus, now, row["currency"]))

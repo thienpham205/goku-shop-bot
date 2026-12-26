@@ -48,6 +48,7 @@ LOG = logging.getLogger("shop")
 TOPUP_ID = re.compile(r"TMSW[0-9A-F]{12}")
 TX_REFERENCE = re.compile(r"[A-Za-z0-9_-]{6,128}")
 PAYMENT_CHOICE = re.compile(r"([a-f0-9]{24}):([1-9][0-9]{0,18})(?::([1-9][0-9]{0,9}))?")
+DIRECT_CHOICE = re.compile(f"({'|'.join(BINANCE_CHANNELS)}):{PAYMENT_CHOICE.pattern}")
 SOURCE_PAGE = re.compile(r"[0-9]{1,6}")
 SEARCH_TERM = re.compile(r"[a-z0-9][a-z0-9 ]{0,39}")
 BANK_ORDER = re.compile(r"TMS[0-9A-F]{12}")
@@ -886,9 +887,16 @@ class ShopBot:
         """The ways to pay for what the buyer chose, a top-up when the wallet is short, and a way to choose again."""
         rows = [[button(t("bank_transfer"), f"pb:{draft.token}")]] if bank and self.sepay_ready() else []
         rows.append([button(t("wallet_confirm_total", total=self.money(total)), f"pw:{draft.token}")])
+        rows[-1:-1] = [[button(t("pay_direct", method=BINANCE_CHANNELS[channel], total=self.money(total)), f"px:{channel}:{draft.token}")]
+                       for channel in self.direct_channels()]
         if balance < total:
             rows.append([button(t("topup"), "topup")])
         return [*rows, [change]]
+
+    def direct_channels(self):
+        """The Binance channels a Global bot's buyer can pay an order with, without topping up first."""
+        binance = self.settings.binance
+        return [channel for channel in BINANCE_CHANNELS if self.global_bot and binance and binance.ready(channel)]
 
     def prompt_slot_emails(self, chat, draft, error=""):
         t = translator(self.store.language(chat))
@@ -968,7 +976,7 @@ class ShopBot:
         if accounts := draft.inputs.get("customer_accounts"):
             lines.extend(f"{t('purchase_accounts_label')} <code>{escape(account)}</code>" for account in accounts)
         wallet = draft.method == "wallet"
-        rows = [[button(t("confirm_payment" if wallet else "create_order_qr"), f"pc:{draft.token}")]]
+        rows = [[button(t("create_order_qr" if draft.method == "bank" else "confirm_payment"), f"pc:{draft.token}")]]
         if wallet:
             balance = self.bank_orders.balance(chat)
             lines.append(f"{t('wallet_balance')} {self.money(balance)}")
@@ -978,7 +986,8 @@ class ShopBot:
         self.send(chat, "\n".join(lines), parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
 
     def source_invoice(self, chat, reference, *, method=None, price=None, checkout_message=None, inputs=None, quantity=None,
-                       emails=()):
+                       emails=(), received=False):
+        """received: the wallet was just filled by a direct payment for this very order."""
         t = translator(self.store.language(chat))
         settings = self.settings
         key = self.catalog_source()[0]
@@ -997,8 +1006,12 @@ class ShopBot:
         if method == "bank" and not self.sepay_ready():
             self.send(chat, t("bank_unavailable"))
             return
+        direct = method in BINANCE_CHANNELS
+        if direct and method not in self.direct_channels():
+            self.send(chat, t("binance_unavailable"))
+            return
         snapshot = None
-        if method in {"bank", "wallet"} and not settings.test and key:
+        if (direct or method in {"bank", "wallet"}) and not settings.test and key:
             try:
                 snapshot = self.sync.checkout_snapshot()
             except CatalogError:
@@ -1034,6 +1047,8 @@ class ShopBot:
             self.send(chat, f"<b>{escape(self.local(chat, product.name))}</b>\n{t('total')} <b>{self.money(current)}</b>"
                       f"\n{t('wallet_balance')} {self.money(self.bank_orders.balance(chat))}",
                       parse_mode="HTML", protect_content=True, reply_markup=keyboard(
+                          *([button(t("pay_direct", method=BINANCE_CHANNELS[channel], total=self.money(current)), f"qx:{channel}:{choice}")]
+                            for channel in self.direct_channels()),
                           [button(f"👛 {t('pay_wallet')}", f"wc:{choice}")],
                           *([[button(t("bank_transfer"), f"qp:{choice}")]] if self.sepay_ready() else []),
                           [button(t("topup"), "topup"), button(t("catalog_back"), "shop:0")]))
@@ -1042,7 +1057,7 @@ class ShopBot:
             self.send(chat, t("price_changed"))
             return
         if purchase_fields(product) and inputs is None:
-            draft = self.start_purchase_draft(chat, product, current, "bank" if method == "bank" else "wallet", checkout_message)
+            draft = self.start_purchase_draft(chat, product, current, "wallet" if method == "wallet_preview" else method, checkout_message)
             self.prompt_purchase_input(chat, draft, purchase_fields(product)[0])
             return
         if purchase_parameters(product, inputs or {}, quantity=quantity) is None:
@@ -1076,7 +1091,9 @@ class ShopBot:
                 if monotonic() < self.balance_retry_after:
                     raise SupplierFundsUnavailable
                 balance = fetch_balance(settings.supplier_key)
-            if len(emails) > 1:
+            if direct:
+                ready = self.bank_orders.can_order(chat, product, price, inputs, quantity, max(1, len(emails)), balance)
+            elif len(emails) > 1:
                 status, orders = self.bank_orders.create_slot_orders(chat, product, price, checkout_message, emails, balance)
                 order = orders[0] if orders else None
             elif method == "wallet":
@@ -1092,10 +1109,20 @@ class ShopBot:
         except SupplierFundsUnavailable:
             self.send(chat, t("supplier_funds_unavailable"))
             return
+        total = price * max(1, len(emails))
+        if direct:
+            if ready:
+                count = len(emails) or quantity or 1
+                self.quote_crypto(chat, method, total * USDT_UNIT // 100, json.dumps({
+                    "reference": reference, "title": product.name, "count": count, "price": price, "quantity": quantity,
+                    "inputs": inputs, "emails": emails, "message": checkout_message}, ensure_ascii=False))
+            else:
+                self.send(chat, t("price_stock_changed"))
+            return
         if method == "wallet":
-            total = price * max(1, len(emails))
             if status == "created":
-                paid = t("wallet_paid", amount=self.money(total), balance=self.money(self.bank_orders.balance(chat)))
+                paid = t("direct_paid" if received else "wallet_paid", amount=self.money(total),
+                         balance=self.money(self.bank_orders.balance(chat)))
                 if len(emails) > 1:
                     paid += "\n\n" + "\n".join([t("slot_orders", count=len(orders)),
                                                 *(f"{entry['code']} · {email}" for entry, email in zip(orders, emails))])
@@ -1222,21 +1249,40 @@ class ShopBot:
         if not units or units * binance.rate // USDT_UNIT > MAX_TOPUP:
             self.send(chat, t("usdt_invalid", max=vnd(MAX_TOPUP)))
             return
+        if self.quote_crypto(chat, channel, units):
+            self.crypto_topup_prompts.pop(chat, None)
+
+    def quote_crypto(self, chat, channel, units, purchase=None):
+        """Ask for a USDT transfer that fills the wallet, or pays for a purchase; False when it cannot be asked for."""
+        t = translator(self.store.language(chat))
+        binance = self.settings.binance
         try:
             receiver, minimum = binance.destination(channel)
         except BinanceError as error:
             LOG.warning("Binance %s: %s", channel, error)
             self.send(chat, t("binance_unavailable"))
-            return
+            return False
         if units < minimum:
             self.send(chat, t("usdt_below_minimum", minimum=usdt_label(minimum)))
-            return
-        topup = self.bank_orders.create_crypto_topup(chat, units, channel, receiver, binance.rate)
+            return False
+        topup = self.bank_orders.create_crypto_topup(chat, units, channel, receiver, binance.rate, purchase)
         if not topup:
             self.send(chat, t("crypto_quote_unavailable"))
-            return
-        self.crypto_topup_prompts.pop(chat, None)
+            return False
         self.send_crypto_topup(chat, topup)
+        return True
+
+    def buy_paid(self, row):
+        """A direct payment arrived: make its order from the wallet it filled. When that fails the buyer learns why and
+        that the money is in the wallet. The checkout message makes sure one checkout buys once, however often this runs."""
+        chat, wanted = row["buyer"], json.loads(row["purchase"])
+        bought = partial(self.bank_orders.order_for_checkout, chat, wanted["message"], wanted["reference"])
+        if not bought():
+            self.source_invoice(chat, wanted["reference"], method="wallet", price=wanted["price"], checkout_message=wanted["message"],
+                                inputs=wanted["inputs"], quantity=wanted["quantity"], emails=wanted["emails"], received=True)
+            if bought():
+                return
+        self.topup_status(chat, row["code"])
 
     def send_crypto_topup(self, chat, row):
         t = translator(self.store.language(chat))
@@ -1244,13 +1290,16 @@ class ShopBot:
         receiver_label = t(f"{row['channel']}_recipient")
         amount = usdt_label(row["crypto_units"])
         usdt = row["currency"] == "usdt"
-        text = t("crypto_quote_global" if usdt else "crypto_quote", method=BINANCE_CHANNELS[row["channel"]], code=row["code"],
+        wanted = json.loads(row["purchase"] or "{}")
+        product = f"{escape(self.local(chat, wanted['title']))} × {wanted['count']}" if wanted else ""
+        text = t("direct_quote" if wanted else "crypto_quote_global" if usdt else "crypto_quote", product=product,
+                 method=BINANCE_CHANNELS[row["channel"]], code=row["code"],
                  amount=amount, credit=self.money(row["crypto_units"] * 100 // USDT_UNIT) if usdt else vnd(row["amount"]),
                  rate=vnd(row["vnd_per_usdt"]), label=receiver_label, receiver=escape(row["receiver"]), expires=expires)
         rows = [[{"text": t("copy_crypto_receiver"), "copy_text": {"text": row["receiver"]}},
                  {"text": t("copy_crypto_amount"), "copy_text": {"text": amount.split()[0]}}],
                 [button(t("send_reference"), f"wo:{row['code']}")],
-                [button(t("check_topup"), f"wt:{row['code']}"), button(t("your_wallet"), "wallet")]]
+                [button(t("check_order" if wanted else "check_topup"), f"wt:{row['code']}"), button(t("your_wallet"), "wallet")]]
         self.send(chat, text, parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
 
     def prompt_reference(self, chat, code):
@@ -2094,12 +2143,19 @@ class ShopBot:
             method = {"wc": "wallet_preview", "wp": "wallet", "qp": "bank"}[action]
             self.source_invoice(chat, choice[1], method=method, price=int(choice[2]),
                                 checkout_message=int(choice[3]) if choice[3] else message_id)
-        elif action in {"pc", "pb", "pw"} and ORDER_ID.fullmatch(value):
+        elif action == "qx" and type(message_id) is int and (choice := DIRECT_CHOICE.fullmatch(value)):
+            self.source_invoice(chat, choice[2], method=choice[1], price=int(choice[3]),
+                                checkout_message=int(choice[4]) if choice[4] else message_id)
+        elif action in {"pc", "pb", "pw", "px"} and ORDER_ID.fullmatch(value.rpartition(":")[2]):
+            channel, _, token = value.rpartition(":")
             draft = self.purchase_drafts.get(chat)
-            if not draft or draft.token != value or draft.prompt_id is not None or draft.expires <= monotonic():
+            if not draft or draft.token != token or draft.prompt_id is not None or draft.expires <= monotonic():
                 self.send(chat, translator(self.store.language(chat))("purchase_expired"))
                 return
-            method = draft.method if action == "pc" else "wallet" if action == "pw" or len(draft.emails) > 1 else "bank"
+            if action == "px":
+                method = channel if channel in BINANCE_CHANNELS else None
+            else:
+                method = draft.method if action == "pc" else "wallet" if action == "pw" or len(draft.emails) > 1 else "bank"
             if method and (action == "pc" or draft.quantity is not None):
                 self.source_invoice(chat, source_ref(draft.product.product_id), method=method, price=draft.price,
                                     # a chosen quantity is paid once from the message that sums it up
@@ -2271,7 +2327,10 @@ class ShopBot:
         deposit = self.bank_orders.topup_notice()
         if deposit:
             try:
-                self.topup_status(deposit["buyer"], deposit["code"])
+                if deposit["purchase"] and deposit["state"] == "credited":
+                    self.buy_paid(deposit)
+                else:
+                    self.topup_status(deposit["buyer"], deposit["code"])
             except TelegramError:
                 self.bank_orders.topup_notified(deposit["code"], False)
             else:
