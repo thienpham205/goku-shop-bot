@@ -386,6 +386,9 @@ class ShopToolsTests(TestCase):
         job = {"code": order["code"], "product_id": product_id, "cost": 40_000, "quantity": 1}
         market.settle_source("me", job, Fulfillment("fulfilled", "acc|pw", "SRC-1"))
         self.assertEqual((market.balance("me"), market.balance("admin")), (60_000, 40_000))  # charged once
+        # another shop that found the same source order gets neither the goods nor the charge
+        self.assertFalse(market.settle_source("other", job, Fulfillment("supplier_pending", provider_code="SRC-1")))
+        self.assertEqual(market.balance("other"), 0)
         market.settle_source("me", job, Fulfillment("rejected", provider_code="SRC-1"))
         market.settle_source("me", job, Fulfillment("rejected", provider_code="SRC-1"))
         self.assertEqual((market.balance("me"), market.balance("admin")), (100_000, 0))  # the source cancelled: paid back once

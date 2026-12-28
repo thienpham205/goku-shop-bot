@@ -442,15 +442,19 @@ class Market:
 
     def settle_source(self, reseller, job, result):
         """Charge the reseller once the source took the admin's money for a paid order; give it back if the source
-        then cancels. Safe to call again with the same result."""
+        then cancels. Safe to call again with the same result. False when another order already has this source order:
+        two shops looking for a lost one at the same moment can find the same."""
         listing = self.source_listing(job["product_id"])
         charged = result.state in {"fulfilled", "supplier_pending"} or (result.state == "review" and result.provider_code)
         if listing is None or not (charged or result.state == "rejected"):
-            return
+            return True
         reference, cost, now = f"{reseller}:{job['code']}", job["cost"], int(time())
         with self.transaction():
             trade = self.db.execute("SELECT state FROM trades WHERE reseller=? AND code=?", (reseller, job["code"])).fetchone()
             if charged and trade is None:
+                if result.provider_code and self.db.execute("SELECT 1 FROM trades WHERE sku=? AND provider_code=?",
+                                                            (listing["sku"], result.provider_code)).fetchone():
+                    return False
                 source_cost = result.cost
                 if source_cost is None and (item := self.source_products().get(listing["sku"])) and (unit := unit_price(item)):
                     source_cost = unit * job["quantity"]
@@ -467,6 +471,7 @@ class Market:
                 self.db.executemany("INSERT INTO ledger (account, kind, reference, delta, note, created) VALUES (?, 'refund', ?, ?, ?, ?)",
                                     ((reseller, reference, cost, "Nguồn hàng hủy đơn", now),
                                      (listing["seller"], f"{reference}:seller", -cost, "Nguồn hàng hủy đơn", now)))
+        return True
 
     def listings(self):
         return self.db.execute("SELECT * FROM listings ORDER BY name COLLATE NOCASE, id").fetchall()

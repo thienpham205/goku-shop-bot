@@ -421,7 +421,7 @@ def fulfill_order(key, order, test=False):
                                "Idempotency-Key": order["order_id"]})
     result, unanswered = None, Fulfillment("sending", delay=45)
     try:
-        with build_opener(NoRedirect()).open(request, timeout=9) as response:
+        with build_opener(NoRedirect()).open(request, timeout=60) as response:
             result = json.loads(response.read(192_000))
     except HTTPError as error:
         with error:

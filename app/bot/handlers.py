@@ -2338,8 +2338,9 @@ class ShopBot:
             elif job["state"] in {"pending", "expired"}:
                 self.bank_orders.record_transfer(job["code"], result)
             else:
-                if self.market and job["product_id"].startswith(MARKET_PREFIX):
-                    self.market.settle_source(self.settings.market_account, job, result)
+                if (self.market and job["product_id"].startswith(MARKET_PREFIX)
+                        and not self.market.settle_source(self.settings.market_account, job, result)):
+                    result = Fulfillment("sending", delay=30)
                 self.bank_orders.finish(job, result)
         # No supplier job is in flight here, so a cancelled order cannot also be bought.
         self.bank_orders.apply_cancellations()
@@ -2399,9 +2400,11 @@ class ShopBot:
                         return True
                     self.bank_orders.finish(job, Fulfillment("fulfilled", delivery) if delivery else Fulfillment("rejected"))
                     return True
+                taken = self.bank_orders.source_codes() | self.market.source_codes()
                 if kind := provider_kind(listing["sku"]):
                     work = self.executor.submit(fulfill_provider, kind, self.market.provider_key(kind),
-                                                {**job, "product_id": listing["sku"]}, self.market.deposit_settings()["rate"],
+                                                {**job, "product_id": listing["sku"], "source_name": listing["name"],
+                                                 "taken": taken}, self.market.deposit_settings()["rate"],
                                                 self.settings.test)
                     self.bank_job = (job, work)
                     return True
@@ -2411,7 +2414,7 @@ class ShopBot:
                 work = self.executor.submit(fulfill_order, self.catalog_source()[0],
                                             {**job, "product_id": listing["sku"], "cost": paid,
                                              "source_name": source.name if source else listing["name"],
-                                             "taken": self.bank_orders.source_codes() | self.market.source_codes()}, self.settings.test)
+                                             "taken": taken}, self.settings.test)
             else:
                 work = self.executor.submit(fulfill_order, self.settings.supplier_key,
                                             {**job, "source_name": job["title"], "taken": self.bank_orders.source_codes()}, self.settings.test)

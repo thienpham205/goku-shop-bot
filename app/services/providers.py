@@ -6,8 +6,10 @@ clearly say delivered, pending or refused is never bought again unless the sourc
 returns the first order.
 """
 
+from datetime import datetime
 from html import unescape
 import json
+import logging
 from math import ceil
 import re
 from dataclasses import dataclass, replace
@@ -18,6 +20,9 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
 
 from app.services.supplier import PENDING_CHECK_SECONDS, CatalogError, Fulfillment, NoRedirect
+
+LOG = logging.getLogger(__name__)
+PURCHASE_SECONDS = 120  # some goods take a source over a minute; this bot's other payments and orders wait meanwhile
 
 
 @dataclass(frozen=True)
@@ -202,7 +207,7 @@ def call(kind, key, path, body=None, headers=None):
                       headers={provider.header: value, "Accept": "application/json", "User-Agent": "Mozilla/5.0",
                                **({"Content-Type": "application/json"} if body is not None else {}), **(headers or {})})
     try:
-        with build_opener(NoRedirect()).open(request, timeout=30) as response:
+        with build_opener(NoRedirect()).open(request, timeout=30 if body is None else PURCHASE_SECONDS) as response:
             status, raw = response.status, response.read(20_000_000)
     except HTTPError as error:
         with error:
@@ -260,6 +265,9 @@ def fetch_balance(kind, key):
 IDEMPOTENT = {"sson", "cupponhub", "ozoraaastore", "lojinha", "vexoran", "chipiti", "doomsbot", "tgshop"}
 # Sources that find an order by our own reference, so a lost answer is looked up before anything is sent again.
 FINDS_BY_REFERENCE = {"ozoraaastore", "lojinha", "vexoran", "chipiti", "tgshop"}
+# It takes no reference, but its list of latest orders shows an order whose answer was lost.
+LISTS_ORDERS = {"khommo"}
+FIND_TRIES = 60  # half a minute apart; then a person looks
 DONE = {"completed", "complete", "success", "succeeded", "delivered", "done"}
 WAITING = {"pending", "processing", "queued", "in_progress", "waiting", "delivering", "needs_admin"}
 
@@ -573,6 +581,23 @@ def lookup(kind, key, reference, code):
     raise ValueError(kind)
 
 
+def find_lost_order(kind, key, order):
+    """Follow up a purchase whose answer was lost, never sending it again: the first order for the same product and
+    quantity made after this one was paid that no other shop order has (order["taken"]: their codes)."""
+    status, data = call(kind, key, "/orders?page=1&limit=100")
+    if status != 200:
+        return unclear(status)
+    since = order["confirmed_at"] - 30
+    made = [(datetime.fromisoformat(row["createdAt"].replace("Z", "+00:00")).timestamp(), row["orderNo"]) for row in data["data"]
+            if " ".join(row["productName"].split())[:180] == order["source_name"] and row["quantity"] == order["quantity"]
+            and row["status"].lower() in DONE | WAITING and row["orderNo"] not in order["taken"]]
+    found = min((row for row in made if since <= row[0] <= since + 3600), default=None)
+    if found is None:
+        raise Unclear("Chưa thấy đơn trong danh sách đơn của nguồn.")
+    LOG.warning("Tìm lại được đơn %s %s cho %s", kind, found[1], order["order_id"])
+    return "pending", found[1]
+
+
 def outcome(result, quantity):
     if result[0] == "delivered":
         # fewer lines than units is a short delivery: a person looks at it
@@ -608,6 +633,8 @@ def fulfill(kind, key, order, rate, test=False):
             found = lookup(kind, key, reference, None)
             if found[0] != "missing":
                 return outcome(found, quantity)
+        elif kind in LISTS_ORDERS:
+            return replace(outcome(find_lost_order(kind, key, order), quantity), delay=0)
         elif kind not in IDEMPOTENT:
             return Fulfillment("review")  # the bot stopped while buying: the first order may exist
         found = purchase(kind, key, sku, quantity, reference, order["cost"])
@@ -616,7 +643,11 @@ def fulfill(kind, key, order, rate, test=False):
         return replace(outcome(found, quantity), cost=cost)
     except CatalogError:
         return Fulfillment("queued", delay=60)  # only the price check raises this: nothing was bought
-    except (Unclear, KeyError, AttributeError, TypeError, ValueError):
+    except (Unclear, KeyError, AttributeError, TypeError, ValueError) as error:
+        LOG.warning("Đơn %s ở %s, lần %s: %s", reference, kind, order["attempts"],
+                    error if isinstance(error, Unclear) else type(error).__name__)
         if order["state"] == "supplier_pending":
             return Fulfillment("supplier_pending", provider_code=code, delay=PENDING_CHECK_SECONDS)
+        if kind in LISTS_ORDERS and order["attempts"] < FIND_TRIES:
+            return Fulfillment("sending", delay=30)
         return Fulfillment("sending", delay=60) if kind in IDEMPOTENT else Fulfillment("review")

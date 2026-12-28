@@ -178,9 +178,9 @@ class BuyingTests(TestCase):
         for kind in PROVIDERS:
             with self.subTest(kind):
                 first = self.buy(kind, [lost])
-                self.assertEqual(first.state, "sending" if kind in IDEMPOTENT else "review")
+                self.assertEqual(first.state, "sending" if kind in IDEMPOTENT | {"khommo"} else "review")
         # The bot stopped in the middle of buying: a source without references is left to the operator.
-        for kind in ("khommo", "silvex", "mailaobing"):
+        for kind in ("silvex", "mailaobing"):
             self.assertEqual((self.buy(kind, attempts=2, state="sending").state, self.posts), ("review", []))
         # A source that finds our order again delivers it without a second purchase...
         found = self.buy("chipiti", gets=(200, DELIVERED["chipiti"][0]), attempts=2, state="sending")
@@ -194,9 +194,26 @@ class BuyingTests(TestCase):
         self.assertEqual(self.buy("sson", [refused]).state, "rejected")
         # sent again, "no balance" may mean the first order took it
         self.assertEqual(self.buy("sson", [refused], attempts=2, state="sending").state, "review")
-        self.assertEqual(self.buy("khommo", [(502, None)]).state, "review")
+        self.assertEqual(self.buy("silvex", [(502, None)]).state, "review")
         pending = self.buy("silvex", gets=(404, None), state="supplier_pending", provider_code="S1")
         self.assertEqual((pending.state, pending.provider_code), ("supplier_pending", "S1"))
+
+    def test_khommo_order_with_a_lost_answer_is_found_in_its_list(self):
+        def row(code, second, **fields):
+            return {"orderNo": code, "status": "COMPLETED", "productName": "Canva  Pro", "quantity": 1,
+                    "createdAt": f"2026-12-28T02:53:{second:02}.795Z"} | fields
+        paid = 1798426429  # 02:53:49
+        lost = {"attempts": 2, "state": "sending", "confirmed_at": paid, "source_name": "Canva Pro", "taken": {"TAKEN"}}
+        others = [row("OLD", 10), row("TAKEN", 50), row("TWO", 51, quantity=2), row("OTHER", 51, productName="Muse"),
+                  row("BROKEN", 52, status="FAILED")]
+        self.assertEqual(self.buy("khommo", [(502, None)]).state, "sending")
+        for rows, code in ((others + [row("LATER", 58), row("OURS", 53, status="PROCESSING")], "OURS"), (others, None)):
+            found = self.buy("khommo", gets=(200, {"ok": True, "data": rows}), **lost)
+            self.assertEqual((found.state, found.provider_code, self.posts), ("supplier_pending" if code else "sending", code, []))
+        for answer in ((200, {"ok": True, "data": others}), (500, None), (200, None)):  # nobody finds it: a person looks
+            self.assertEqual((self.buy("khommo", gets=answer, **lost | {"attempts": 60}).state, self.posts), ("review", []))
+        done = self.buy("khommo", gets=(200, DELIVERED["khommo"][0]), state="supplier_pending", provider_code="OURS")
+        self.assertEqual((done.state, done.content, self.posts), ("fulfilled", "a|1", []))
 
     def test_mailaobing_answers(self):
         def error(status, code):
