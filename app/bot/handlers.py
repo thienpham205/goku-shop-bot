@@ -773,7 +773,9 @@ class ShopBot:
         mark = f'<tg-emoji emoji-id="{icon}">{marker}</tg-emoji>' if icon else marker
         stock_text = format_stock(count)
         unit = t("unit_slot" if product.group == "slot" else "unit_account")
-        detail = (t("price_stock", price=self.money(price), stock=stock_text, unit=unit, sold=self.bank_orders.sold(product.product_id))
+        # sold: the source's own count where it tells one, which already holds this shop's sales
+        detail = (t("price_stock", price=self.money(price), stock=stock_text, unit=unit,
+                    sold=max(product.sold or 0, self.bank_orders.sold(product.product_id)))
                   if price is not None else t("supplier_price_stock", price=product.price_label(), stock=stock_text))
         text = f"{mark} <b>{escape(self.local(chat, product.name))}</b>\n{detail}" + (f"\n{t('not_ready')}" if product.not_ready else "")
         offers = product.promotion_labels(language=language) + self.promotion_labels(product, t)

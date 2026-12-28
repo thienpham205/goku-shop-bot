@@ -315,6 +315,9 @@ class WalletTests(TestCase):
         self.bot.source_detail(200, source_ref(self.product.product_id), message_id=19)
         card = self.api.sent("editMessageText")[-1]
         self.assertIn("Price: 40.000 ₫\n➕ In stock: 3 account(s)\n📊 Sold: 0", card["text"])
+        with patch.object(self.bot, "source_stock", return_value=(None, [(replace(self.product, sold=5292), 3)])):
+            self.bot.source_detail(200, source_ref(self.product.product_id), message_id=19)
+        self.assertIn("📊 Sold: 5292 account(s)", self.api.sent("editMessageText")[-1]["text"])  # the source's own count
         self.click(card["reply_markup"]["inline_keyboard"][0][0]["callback_data"], message_id=19)
         summary = self.api.sent("sendMessage")[-1]
         self.assertIn("Wallet balance", summary["text"])
