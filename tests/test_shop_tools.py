@@ -17,7 +17,7 @@ from app.bot.handlers import TelegramError, can_use_button_logos, message_parts
 from app.bot.navigation import BRANDS
 from app.config import Settings, join_place, read_config
 from app.services.market import MONTH, Market, term_months
-from app.services.payments.sepay_orders import BankOrders
+from app.services.payments.sepay_orders import BankOrders, SupplierFundsUnavailable
 from app.services.shop import GLOBAL_BOT, ShopStore
 from app.services.supplier import MARKET_PREFIX, OWN_PREFIX, Fulfillment, SupplierCatalog, SupplierProduct, source_ref
 from tests import test_wallet
@@ -273,9 +273,14 @@ class ShopToolsTests(TestCase):
             self.click(click + "12", message_id=13)
         self.assertEqual(self.orders.balance(200), 200_000)
         self.bot.balance_retry_after = 0
-        with patch("app.services.market.fetch_provider_balance", return_value=Decimal(9)):
+        # an unpaid order for another source holds nothing at this one, one for the same source does
+        elsewhere = replace(self.product, product_id=MARKET_PREFIX + str(market.listings()[1]["id"]))
+        self.assertTrue(self.orders.create(201, elsewhere))
+        with patch("app.services.market.fetch_provider_balance", return_value=Decimal("2.2")):  # exactly this order's 55.000 đ
             self.click(click + "14", message_id=15)
         order = self.orders.history(200)[0]
+        sson = [(55_000, market.bought_at("sson"))]
+        self.assertRaises(SupplierFundsUnavailable, self.orders.require_supplier_funds, sson, 1, int(time()))
         self.assertEqual((order["amount"], order["cost"]), (70_000, 55_000))
         bought = []
         with patch("app.bot.handlers.fulfill_provider", side_effect=lambda kind, key, job, rate, test: bought.append(

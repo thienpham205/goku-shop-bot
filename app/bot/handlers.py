@@ -1082,15 +1082,14 @@ class ShopBot:
         try:
             balance = None
             if product.product_id.startswith(MARKET_PREFIX):
-                # shortcut: in-flight supplier orders also count against the market wallet; split the reserve by source
-                # if that ever blocks a sale the wallet could pay for.
-                balance = self.market.balance(settings.market_account) if self.market else 0
+                balance = [(self.market.balance(settings.market_account) if self.market else 0, None)]
                 listing = self.market.source_listing(product.product_id) if self.market else None
                 if listing and not settings.test:
                     # the admin's source balance pays the source; it must cover this order too
                     kind = provider_kind(listing["sku"])
-                    balance = min(balance, self.read_balance(partial(self.market.provider_balance, kind) if kind else
-                                                             partial(fetch_balance, self.catalog_source()[0])))
+                    balance.append((self.read_balance(partial(self.market.provider_balance, kind) if kind else
+                                                      partial(fetch_balance, self.catalog_source()[0])),
+                                    self.market.bought_at(kind)))
             elif not settings.test and not product.product_id.startswith(OWN_PREFIX):
                 balance = self.read_balance(partial(fetch_balance, settings.supplier_key))
             if direct:

@@ -440,6 +440,11 @@ class Market:
         listing = self.listing(int(number))
         return listing if listing and listing["database"] == SOURCE else None
 
+    def bought_at(self, kind):
+        """Every market product id bought with the admin's balance at one source; kind None: the main source."""
+        return {f"{MARKET_PREFIX}{row['id']}" for row in self.db.execute("SELECT id, sku FROM listings WHERE database=?", (SOURCE,))
+                if provider_kind(row["sku"]) == kind}
+
     def settle_source(self, reseller, job, result):
         """Charge the reseller once the source took the admin's money for a paid order; give it back if the source
         then cancels. Safe to call again with the same result. False when another order already has this source order:

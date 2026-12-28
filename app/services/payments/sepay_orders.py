@@ -500,17 +500,20 @@ class BankOrders:
             count = min(count, max(0, offer["stock_limit"] - reserved))
         return count
 
-    def require_supplier_funds(self, balance, cost, now):
-        if balance is None:
+    def require_supplier_funds(self, balances, cost, now):
+        """balances: the VND that pays for the order, or a list of (VND, the product ids it pays for, None for all) when
+        several must each cover it: an open order holds money only where it will be bought."""
+        if balances is None:
             return
-        reserved = self.db.execute("""
-            SELECT coalesce(sum(cost), 0) FROM bank_orders
+        held = self.db.execute("""
+            SELECT product_id, cost FROM bank_orders
             WHERE state IN ('paid','sending','awaiting_supplier_funds')
                OR (state='pending' AND created>?)
                OR (state='review' AND attempts>0 AND transaction_id IS NOT NULL AND provider_code IS NULL)
-        """, (now - QUOTE_SECONDS,)).fetchone()[0]
-        if balance - reserved < cost:
-            raise SupplierFundsUnavailable
+        """, (now - QUOTE_SECONDS,)).fetchall()
+        for balance, products in balances if isinstance(balances, list) else [(balances, None)]:
+            if balance - sum(row["cost"] or 0 for row in held if products is None or row["product_id"] in products) < cost:
+                raise SupplierFundsUnavailable
 
     def create(self, buyer, product, *, expected_price=None, checkout_message=None, inputs=None, quantity=None,
                supplier_balance=None):
