@@ -395,6 +395,8 @@ class ShopBot:
         """What a shop or seller wrote (a name, description or guide), in English for a buyer who chose English."""
         return self.translations.english(text) if self.translations and self.store.language(chat) == "en" else text
 
+    # protect_content is only for messages with delivered goods: a phone refuses a screenshot of the whole chat while any
+    # protected message is in view, and buyers need one (or the saved QR) to pay from their bank app.
     def send(self, chat, text, **params):
         return self.api.call("sendMessage", chat_id=chat, text=text,
                              link_preview_options={"is_disabled": True}, **params)
@@ -883,7 +885,7 @@ class ShopBot:
             summary += "\n" + t("promotion_extra", quantity=extra)
         text = f"<b>{escape(self.local(chat, product.name))}</b>\n{summary}\n{t('wallet_balance')} {self.money(balance)}"
         rows = self.payment_rows(t, draft, total, balance, button(t("change_quantity"), f"sq:{reference}"))
-        self.send(chat, text, parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
+        self.send(chat, text, parse_mode="HTML", reply_markup=keyboard(*rows))
 
     def payment_rows(self, t, draft, total, balance, change, *, bank=True):
         """The ways to pay for what the buyer chose, a top-up when the wallet is short, and a way to choose again."""
@@ -902,7 +904,7 @@ class ShopBot:
 
     def prompt_slot_emails(self, chat, draft, error=""):
         t = translator(self.store.language(chat))
-        result = self.send(chat, f"{error}\n\n{t('slot_prompt')}".strip(), protect_content=True, reply_markup={"force_reply": True})
+        result = self.send(chat, f"{error}\n\n{t('slot_prompt')}".strip(), reply_markup={"force_reply": True})
         draft.prompt_id = result.get("message_id") if isinstance(result, dict) else 0
 
     def accept_slot_emails(self, chat, draft, text):
@@ -928,7 +930,7 @@ class ShopBot:
                  f"{t('wallet_balance')} {self.money(balance)}"]
         rows = self.payment_rows(t, draft, total, balance, button(t("slot_reenter"), f"sq:{source_ref(product.product_id)}"),
                                  bank=len(emails) == 1)  # one transfer pays for one order
-        self.send(chat, "\n".join(lines), parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
+        self.send(chat, "\n".join(lines), parse_mode="HTML", reply_markup=keyboard(*rows))
 
     def prompt_purchase_input(self, chat, draft, field, *, invalid=False):
         t = translator(self.store.language(chat))
@@ -939,7 +941,7 @@ class ShopBot:
         if invalid:
             error = t("purchase_invalid_email" if is_email else "purchase_invalid_accounts", quantity=quantity)
             prompt = f"{error}\n\n{prompt}"
-        result = self.send(chat, prompt, protect_content=True, reply_markup={"force_reply": True})
+        result = self.send(chat, prompt, reply_markup={"force_reply": True})
         draft.prompt_id = result["message_id"]
 
     def start_purchase_draft(self, chat, product, price, method=None, checkout_message=None):
@@ -985,7 +987,7 @@ class ShopBot:
             if balance < draft.price:
                 lines.append(t("topup_difference", amount=self.money(draft.price - balance)))
                 rows.append([button(t("topup"), "topup")])
-        self.send(chat, "\n".join(lines), parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
+        self.send(chat, "\n".join(lines), parse_mode="HTML", reply_markup=keyboard(*rows))
 
     def source_invoice(self, chat, reference, *, method=None, price=None, checkout_message=None, inputs=None, quantity=None,
                        emails=(), received=False, patient=False):
@@ -1051,7 +1053,7 @@ class ShopBot:
         if method is None:
             self.send(chat, f"<b>{escape(self.local(chat, product.name))}</b>\n{t('total')} <b>{self.money(current)}</b>"
                       f"\n{t('wallet_balance')} {self.money(self.bank_orders.balance(chat))}",
-                      parse_mode="HTML", protect_content=True, reply_markup=keyboard(
+                      parse_mode="HTML", reply_markup=keyboard(
                           *([button(t("pay_direct", method=BINANCE_CHANNELS[channel], total=self.money(current)), f"qx:{channel}:{choice}")]
                             for channel in self.direct_channels()),
                           [button(f"👛 {t('pay_wallet')}", f"wc:{choice}")],
@@ -1077,7 +1079,7 @@ class ShopBot:
                 rows.insert(0, [button(t("confirm_payment"), f"wp:{choice}")])
             else:
                 text += f"\n{t('topup_difference', amount=self.money(current - balance))}"
-            self.send(chat, text, parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
+            self.send(chat, text, parse_mode="HTML", reply_markup=keyboard(*rows))
             return
         try:
             balance = None
@@ -1130,12 +1132,12 @@ class ShopBot:
                                                 *(f"{entry['code']} · {email}" for entry, email in zip(orders, emails))])
                 else:
                     paid += f"\n{order['code']} · {self.order_state(t, order)}"
-                self.send(chat, paid, protect_content=True)
+                self.send(chat, paid)
             elif status == "existing":
                 self.bank_order_status(chat, order["code"])
             elif status == "balance":
                 difference = self.money(max(0, total - self.bank_orders.balance(chat)))
-                self.send(chat, t("wallet_insufficient", amount=difference), protect_content=True,
+                self.send(chat, t("wallet_insufficient", amount=difference),
                           reply_markup=keyboard([button(t("topup"), "topup")]))
             else:
                 self.send(chat, t("price_stock_changed"))
@@ -1218,7 +1220,7 @@ class ShopBot:
         if type(message_id) is int:
             self.show(chat, "\n".join(lines), rows, message_id, parse_mode="HTML")
         else:
-            self.send(chat, "\n".join(lines), parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
+            self.send(chat, "\n".join(lines), parse_mode="HTML", reply_markup=keyboard(*rows))
 
     def prompt_topup(self, chat):
         if self.global_bot:
@@ -1331,7 +1333,7 @@ class ShopBot:
                  {"text": t("copy_crypto_amount"), "copy_text": {"text": amount.split()[0]}}],
                 [button(t("send_reference"), f"wo:{row['code']}")],
                 [button(t("check_order" if wanted else "check_topup"), f"wt:{row['code']}"), button(t("your_wallet"), "wallet")]]
-        self.send(chat, text, parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
+        self.send(chat, text, parse_mode="HTML", reply_markup=keyboard(*rows))
 
     def prompt_reference(self, chat, code):
         t = translator(self.store.language(chat))
@@ -1386,7 +1388,7 @@ class ShopBot:
         text = f"{code} · {payment}\n{status}"
         if row["state"] == "credited":
             text += f"\n{t('wallet_balance')} {self.money(self.bank_orders.balance(chat))}."
-        self.send(chat, text, protect_content=True, reply_markup=keyboard(*rows))
+        self.send(chat, text, reply_markup=keyboard(*rows))
 
     def send_receiver_qr(self, chat):
         settings = self.settings
@@ -1428,11 +1430,11 @@ class ShopBot:
         markup = keyboard(*rows)
         try:
             self.api.call("sendPhoto", chat_id=chat, photo=fetch_qr_image(qr_url), caption=caption,
-                          parse_mode="HTML", reply_markup=markup, protect_content=True)
+                          parse_mode="HTML", reply_markup=markup)
         except (SepayError, TelegramError):
             self.send(chat, f"{caption}\n\n{escape(self.settings.qr_bank)} · "
                       f"<code>{escape(self.settings.qr_account)}</code>",
-                      parse_mode="HTML", reply_markup=markup, protect_content=True)
+                      parse_mode="HTML", reply_markup=markup)
 
     def order_state(self, t, order):
         """An order's state with its icon, in the buyer's language."""
@@ -1476,7 +1478,7 @@ class ShopBot:
         if order["state"] == "fulfilled":
             rows.append([button(t("warranty"), f"wq:{code}")])
         rows.append([button(t("orders"), "orders")])
-        self.send(chat, "\n".join(lines), parse_mode="HTML", protect_content=True, reply_markup=keyboard(*rows))
+        self.send(chat, "\n".join(lines), parse_mode="HTML", protect_content=bool(content), reply_markup=keyboard(*rows))
         if not content:
             return
         if length > 5600:

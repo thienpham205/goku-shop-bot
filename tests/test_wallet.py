@@ -170,6 +170,13 @@ class WalletTests(TestCase):
         self.assertEqual(orders[2]["amount"], 400_000)
         self.assertEqual(orders[2]["state"], "paid")
         self.assertEqual(len(self.orders.history(200)), 2)
+        self.bot.bank_order_status(200, orders[3]["code"])
+        self.assertTrue(self.api.sent("sendPhoto"))
+        # a screenshot is refused while any protected message is in view, so nothing on the way to paying may be one
+        self.assertFalse([params for _, params in self.api.calls if params.get("protect_content")])
+        self.orders.finish(self.orders.next_job(), Fulfillment("fulfilled", "acc|pw", "S-1"))
+        self.bot.bank_order_status(200, orders[2]["code"])
+        self.assertTrue(self.api.sent("sendMessage")[-1]["protect_content"])
 
     @patch("app.bot.handlers.fetch_qr_image", return_value=b"png")
     def test_upgrade_button_collects_identifier_and_quotes_exact_bank_price(self, fetch):
@@ -366,7 +373,7 @@ class WalletTests(TestCase):
         params = parse_qs(urlsplit(fetch.call_args.args[0]).query)
         self.assertEqual(params["amount"], ["50500"])
         self.assertEqual(params["des"], ["SEVQR " + row["code"]])
-        self.assertTrue(photo["protect_content"])
+        self.assertFalse([params for _, params in self.api.calls if params.get("protect_content")])
         self.assertEqual(self.orders.balance(200), 0)
         self.message("/nap 50000.5")
         self.assertEqual(len(self.orders.topups(200)), 1)
