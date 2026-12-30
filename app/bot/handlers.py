@@ -602,7 +602,10 @@ class ShopBot:
             if self.market:
                 # Other sellers' stock taken from the market: the price is what the market charges this shop.
                 # A shop price under the seller's minimum keeps the product out of the bot.
-                market = [(product, listing) for product, listing in self.market.products(self.settings.market_account, catalog)
+                resold = self.market.products(self.settings.market_account, catalog)
+                if self.bank_orders.follow_market(resold):
+                    offers = self.bank_orders.offers()
+                market = [(product, listing) for product, listing in resold
                           if (offer := offers.get(product.product_id)) and (offer["sale_price"] or 0) >= listing["min_price"]]
                 products = products + [product for product, _ in market]
                 self.own_brands |= {product.product_id: BRAND_KEYS[listing["category"]]

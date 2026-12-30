@@ -74,6 +74,13 @@ def discounted(tiers, quantity, total, tier_total):
     return total
 
 
+def margin_price(margin, cost, minimum):
+    """The bot price of a market product sold at a margin over its market price: "percent:<hundredths of a percent>" or
+    "amount:<VND>". Rounded up to 1 đ, never under the seller's minimum."""
+    kind, value = margin.split(":")
+    return max(minimum, cost + (-(-cost * int(value) // 10_000) if kind == "percent" else int(value)))
+
+
 def shop_price(product, offer, quantity=None, ctv=False):
     """What the bot charges: the shop's price per unit when it set one (its CTV price for a CTV), else the source price,
     lowered by the shop's quantity promotions."""
@@ -82,7 +89,9 @@ def shop_price(product, offer, quantity=None, ctv=False):
         return None
     count = quantity or product.purchase_requirements.get("quantityFixed", 1)
     unit = offer and (ctv and offer["ctv_price"] or offer["sale_price"])
-    return discounted(promotions(offer), count, unit * count if unit else price, lambda tier: tier["price"] * count)
+    total = discounted(promotions(offer), count, unit * count if unit else price, lambda tier: tier["price"] * count)
+    # a price that follows the market stays on sale when the seller raises it, but a CTV price and promotions do not move
+    return max(total, price) if offer and offer["margin"] else total
 
 
 def usdt_cents(amount, rate):
@@ -226,6 +235,9 @@ class BankOrders:
                 self.db.execute("ALTER TABLE bank_offers ADD COLUMN usdt_price INTEGER CHECK(usdt_price > 0)")
             if "promotions" not in offer_columns:
                 self.db.execute("ALTER TABLE bank_offers ADD COLUMN promotions TEXT")  # JSON, see promotions()
+            if "margin" not in offer_columns:
+                # sale_price follows the market price at this margin, see margin_price(); NULL: the shop's fixed price
+                self.db.execute("ALTER TABLE bank_offers ADD COLUMN margin TEXT")
             if "delivered_at" not in order_columns:
                 self.db.execute("ALTER TABLE bank_orders ADD COLUMN delivered_at INTEGER")  # when it became fulfilled
             if "received_amount" not in order_columns:
@@ -269,22 +281,37 @@ class BankOrders:
     def offers(self):
         return {row["product_id"]: row for row in self.db.execute("SELECT * FROM bank_offers")}
 
-    def save_offer(self, product_id, price, stock_limit, featured=None, sale_price=None, ctv_price="keep", usdt_price="keep"):
-        """ctv_price and usdt_price (USDT cents) stay as stored unless given (None clears them)."""
+    def follow_market(self, resold):
+        """Move the prices sold at a margin with the market's; resold: Market.products(). Returns whether one moved."""
+        margins = {row["product_id"]: row for row in self.db.execute(
+            "SELECT product_id, sale_price, margin FROM bank_offers WHERE margin IS NOT NULL")}
+        moved = [(price, product.product_id, offer["margin"]) for product, listing in resold
+                 if (offer := margins.get(product.product_id))
+                 and (price := margin_price(offer["margin"], listing["price"], listing["min_price"])) != offer["sale_price"]]
+        if moved:
+            with self.db:
+                self.db.executemany("UPDATE bank_offers SET sale_price=? WHERE product_id=? AND margin=?", moved)
+        return bool(moved)
+
+    def save_offer(self, product_id, price, stock_limit, featured=None, sale_price=None, ctv_price="keep", usdt_price="keep",
+                   margin="keep"):
+        """ctv_price, usdt_price (USDT cents) and margin stay as stored unless given (None clears them)."""
         now = int(time())
-        keep, keep_usdt = ctv_price == "keep", usdt_price == "keep"
+        keep, keep_usdt, keep_margin = ctv_price == "keep", usdt_price == "keep", margin == "keep"
         with self.db:
             self.db.execute("""
-                INSERT INTO bank_offers(product_id, price, stock_limit, featured, sale_price, ctv_price, usdt_price)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO bank_offers(product_id, price, stock_limit, featured, sale_price, ctv_price, usdt_price, margin)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(product_id) DO UPDATE SET price=excluded.price, stock_limit=excluded.stock_limit,
                     sale_price=excluded.sale_price,
                     ctv_price=CASE WHEN ? THEN bank_offers.ctv_price ELSE excluded.ctv_price END,
                     usdt_price=CASE WHEN ? THEN bank_offers.usdt_price ELSE excluded.usdt_price END,
+                    margin=CASE WHEN ? THEN bank_offers.margin ELSE excluded.margin END,
                     featured=CASE WHEN ? IS NULL THEN bank_offers.featured WHEN ? = 0 THEN 0
                                   WHEN bank_offers.featured > 0 THEN bank_offers.featured ELSE ? END
             """, (product_id, price, stock_limit, now if featured else 0, sale_price, None if keep else ctv_price,
-                  None if keep_usdt else usdt_price, keep, keep_usdt, featured, int(bool(featured)), now))
+                  None if keep_usdt else usdt_price, None if keep_margin else margin, keep, keep_usdt, keep_margin,
+                  featured, int(bool(featured)), now))
 
     def save_promotions(self, product_id, price, tiers):
         """Replace a product's quantity promotions; price records the source price when the product has no offer yet."""
@@ -301,7 +328,10 @@ class BankOrders:
         if not tier or "customer_accounts" in purchase_fields(product):
             return 0
         extra = min(tier["bonus"], self.remaining(product, offer) - quantity)
-        return extra if extra > 0 and sale_cost(product, quantity=quantity + extra) is not None else 0
+        cost = sale_cost(product, quantity=quantity + extra) if extra > 0 else None
+        if cost is None or offer["margin"] and shop_price(product, offer, quantity, ctv=True) < cost:
+            return 0  # the market price rose since: free units would be given at a loss
+        return extra
 
     def is_ctv(self, buyer):
         row = self.db.execute("SELECT ctv FROM bot_customers WHERE user_id=?", (buyer,)).fetchone()

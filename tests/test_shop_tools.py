@@ -200,6 +200,45 @@ class ShopToolsTests(TestCase):
         product = next(item for item, _ in self.bot.source_stock()[1] if item.product_id == product_id)
         self.assertEqual((product.name, product.description), ("Netflix 1 tháng BH 15 ngày", "Mô tả của shop"))
 
+    def test_a_price_at_a_margin_follows_the_market_and_never_sells_at_a_loss(self):
+        root = Path(self.directory.name)
+        seller = ShopStore(root / "seller.sqlite3")
+        self.addCleanup(seller.close)
+        seller.upsert_product("nf", "Netflix", 50_000)
+        seller.add_stock("nf", [f"a{number}|p" for number in range(20)])
+        market = Market(root / "market.sqlite3")
+        self.addCleanup(market.close)
+        put = lambda price, minimum: market.put("seller", "SellerBot", root / "seller.sqlite3", seller.product("nf"), price, minimum)
+        put(30_000, 31_000)
+        listing = market.listings()[0]["id"]
+        market.resell(listing, "me", "ExampleBot")
+        product_id = MARKET_PREFIX + str(listing)
+        self.bot.market = market
+        self.bot.settings = replace(self.bot.settings, market_account="me")
+
+        def price(quantity=None, buyer=None):
+            product = next(item for item, _ in self.bot.source_stock()[1] if item.product_id == product_id)
+            return self.orders.price(product, quantity, buyer)
+        save = lambda margin: self.orders.save_offer(product_id, 30_000, None, sale_price=40_000, margin=margin)
+        save("percent:1250")
+        self.assertEqual(price(), 33_750)
+        put(40_001, 40_001)
+        self.assertEqual(price(), 45_002)  # rounded up
+        put(20_000, 26_000)
+        self.assertEqual(price(), 26_000)  # down as well, but not under the seller's minimum
+        save("amount:30000")
+        self.assertEqual(price(), 50_000)
+        self.orders.save_offer(product_id, 30_000, None, True, 50_000)  # another setting keeps the margin
+        self.orders.save_promotions(product_id, 0, [{"kind": "price", "min": 5, "price": 35_000}, {"kind": "bonus", "min": 5, "bonus": 1}])
+        product = next(item for item, _ in self.bot.source_stock()[1] if item.product_id == product_id)
+        self.assertEqual((price(5), self.orders.bonus(product, 5, self.orders.offer(product_id))), (175_000, 1))
+        put(60_000, 60_000)  # the promotion's price is now under what the market charges
+        product = next(item for item, _ in self.bot.source_stock()[1] if item.product_id == product_id)
+        self.assertEqual((price(), price(5), self.orders.bonus(product, 5, self.orders.offer(product_id))), (90_000, 300_000, 0))
+        save(None)
+        put(20_000, 20_000)
+        self.assertEqual(price(), 40_000)  # fixed again
+
     def test_market_resale_delivers_from_the_seller_and_moves_market_money(self):
         root = Path(self.directory.name)
         seller = ShopStore(root / "seller.sqlite3")
